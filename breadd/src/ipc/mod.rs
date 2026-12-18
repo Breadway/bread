@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use bread_shared::apps::{
     event_domain, is_known_app, is_reserved_domain, validate_app_namespace, validate_command_event,
 };
@@ -118,16 +118,29 @@ struct IpcResponse {
     error: Option<String>,
 }
 
-/// Probe an existing socket with the daemon `ping` method. Returns true only
-/// when a live daemon answers `{"ok": true}`, so a second instance refuses to
-/// replace a running daemon's socket (BREAD-78). A stale socket file (dead
-/// daemon) fails to connect or answer and reports false.
-fn daemon_answers_ping(socket_path: &std::path::Path) -> bool {
+/// Outcome of probing an existing socket path before binding.
+#[derive(Debug, PartialEq, Eq)]
+enum SocketProbe {
+    /// Nothing is listening: connect itself failed, so any file at the
+    /// path is the stale socket of a dead daemon and is safe to remove.
+    Stale,
+    /// A live daemon answered the `ping` probe with `{"ok": true}`.
+    LiveDaemon,
+    /// Something is bound and listening at the path but did not answer
+    /// ping `ok` within the timeout: a daemon still in its startup
+    /// window (bound, not yet serving), a wedged daemon, or a foreign
+    /// binder. Unlinking it would orphan that listener exactly like a
+    /// stolen socket, so bind refuses instead (BREAD-89).
+    BoundNoAnswer,
+}
+
+/// Probe an existing socket with the daemon `ping` method (BREAD-78).
+fn probe_existing_socket(socket_path: &std::path::Path) -> SocketProbe {
     use std::io::{BufRead, BufReader, Write};
 
     let mut stream = match std::os::unix::net::UnixStream::connect(socket_path) {
         Ok(stream) => stream,
-        Err(_) => return false,
+        Err(_) => return SocketProbe::Stale,
     };
     let timeout = std::time::Duration::from_millis(500);
     let _ = stream.set_read_timeout(Some(timeout));
@@ -136,17 +149,92 @@ fn daemon_answers_ping(socket_path: &std::path::Path) -> bool {
         .write_all(b"{\"id\":\"startup-probe\",\"method\":\"ping\",\"params\":{}}\n")
         .is_err()
     {
-        return false;
+        return SocketProbe::BoundNoAnswer;
     }
     let mut line = String::new();
     let mut reader = BufReader::new(stream);
     if reader.read_line(&mut line).is_err() {
-        return false;
+        return SocketProbe::BoundNoAnswer;
     }
-    serde_json::from_str::<Value>(&line)
+    let answered_ok = serde_json::from_str::<Value>(&line)
         .ok()
-        .and_then(|v| v.get("result").and_then(|r| r.get("ok")).and_then(Value::as_bool))
-        .unwrap_or(false)
+        .and_then(|v| {
+            v.get("result")
+                .and_then(|r| r.get("ok"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    if answered_ok {
+        SocketProbe::LiveDaemon
+    } else {
+        SocketProbe::BoundNoAnswer
+    }
+}
+
+/// Exclusive singleton lock for the IPC socket, held for process life.
+///
+/// The ping probe alone cannot close two windows (BREAD-89): a second
+/// instance starting while the first is between bind and serve sees a
+/// bound socket that does not answer yet, and two instances starting at
+/// once can both probe before either binds. An `flock` on
+/// `<socket>.lock`, taken before any probe or unlink and held until the
+/// process exits, refuses both deterministically. The kernel releases
+/// the lock when the holder dies, so a restart after a crash re-acquires
+/// it and removes the stale socket. The lock file itself is never
+/// unlinked: removing it would let a contender lock a fresh inode and
+/// defeat the exclusion. Its content is the holder pid, diagnostic only;
+/// the flock is the authority.
+#[derive(Debug)]
+pub struct SocketLock {
+    file: fs::File,
+}
+
+impl SocketLock {
+    fn acquire(socket_path: &std::path::Path) -> Result<Self> {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::io::AsRawFd;
+
+        let mut lock_os = socket_path.as_os_str().to_owned();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+        // truncate(false): the pid record is rewritten only after the
+        // flock is held, below, so a contender never erases it at open.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(anyhow!(
+                    "breadd is already running: {} is locked by another instance (lock file {}), refusing to replace its socket",
+                    socket_path.display(),
+                    lock_path.display()
+                ));
+            }
+            return Err(err).with_context(|| format!("could not lock {}", lock_path.display()));
+        }
+
+        // Diagnostic pid record: truncate first so a shorter new pid never
+        // leaves trailing digits from the previous holder.
+        let _ = file.set_len(0);
+        let _ = (&file).seek(SeekFrom::Start(0));
+        let _ = (&file).write_all(format!("{}\n", process::id()).as_bytes());
+        let _ = file.sync_all();
+
+        Ok(Self { file })
+    }
+}
+
+impl std::os::unix::io::AsRawFd for SocketLock {
+    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+        self.file.as_raw_fd()
+    }
 }
 
 impl Server {
@@ -189,25 +277,51 @@ impl Server {
 
     /// Bind before starting the Lua runtime: module hosts connect immediately
     /// during initial module loading and must never race socket creation.
-    pub fn bind(socket_path: &std::path::Path) -> Result<UnixListener> {
+    ///
+    /// Returns the listener plus the singleton lock guard. The caller must
+    /// keep the guard alive for the life of the process: dropping it
+    /// releases the flock and a second instance could then take the
+    /// socket path (BREAD-89).
+    pub fn bind(socket_path: &std::path::Path) -> Result<(UnixListener, SocketLock)> {
         if let Some(parent) = socket_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
+        // Singleton first, before any probe or unlink: this is what makes
+        // simultaneous starts and the bind-to-serve startup window refuse
+        // deterministically instead of depending on ping timing.
+        let lock = SocketLock::acquire(socket_path)?;
+
         if socket_path.exists() {
-            if daemon_answers_ping(socket_path) {
-                return Err(anyhow!(
-                    "breadd is already running: {} answers ping, refusing to replace its socket",
-                    socket_path.display()
-                ));
+            match probe_existing_socket(socket_path) {
+                SocketProbe::LiveDaemon => {
+                    return Err(anyhow!(
+                        "breadd is already running: {} answers ping, refusing to replace its socket",
+                        socket_path.display()
+                    ));
+                }
+                SocketProbe::BoundNoAnswer => {
+                    return Err(anyhow!(
+                        "breadd is already running: {} is bound by a live process that did not answer ping, refusing to replace its socket",
+                        socket_path.display()
+                    ));
+                }
+                SocketProbe::Stale => {
+                    // Stale socket left by a dead daemon: safe to remove
+                    // and bind. A concurrent cleanup may have removed it
+                    // first; that is the same end state, not an error.
+                    match fs::remove_file(socket_path) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
             }
-            // Stale socket left by a dead daemon: safe to remove and bind.
-            fs::remove_file(socket_path)?;
         }
 
         let listener = UnixListener::bind(socket_path)?;
         fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))?;
-        Ok(listener)
+        Ok((listener, lock))
     }
 
     pub async fn serve(
@@ -692,7 +806,7 @@ mod tests {
     async fn clients_can_connect_before_server_starts_serving() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested/breadd.sock");
-        let listener = Server::bind(&path).unwrap();
+        let (listener, _socket_lock) = Server::bind(&path).unwrap();
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -705,13 +819,13 @@ mod tests {
     }
 
     #[test]
-    fn stale_socket_file_does_not_answer_ping() {
+    fn stale_socket_file_probes_as_stale() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("breadd.sock");
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         drop(listener);
         assert!(path.exists());
-        assert!(!daemon_answers_ping(&path));
+        assert_eq!(probe_existing_socket(&path), SocketProbe::Stale);
     }
 
     #[tokio::test]
@@ -730,17 +844,47 @@ mod tests {
                     let mut writer = stream;
                     let mut line = String::new();
                     let _ = reader.read_line(&mut line);
-                    let _ = writer.write_all(
-                        b"{\"id\":\"startup-probe\",\"result\":{\"ok\":true}}\n",
-                    );
+                    let _ =
+                        writer.write_all(b"{\"id\":\"startup-probe\",\"result\":{\"ok\":true}}\n");
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             }
             let _ = responder_path;
         });
-        assert!(daemon_answers_ping(&path));
+        assert_eq!(probe_existing_socket(&path), SocketProbe::LiveDaemon);
         let err = Server::bind(&path).unwrap_err();
         assert!(err.to_string().contains("already running"), "{err}");
         responder.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_when_socket_bound_but_not_answering() {
+        use std::os::unix::fs::MetadataExt;
+
+        // A listener that has bound the path but is not accepting yet is
+        // the startup window between Server::bind and serve: the probe
+        // connects into the backlog and times out waiting for a ping
+        // answer. That must refuse, not steal the path (BREAD-89).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breadd.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let inode_before = fs::metadata(&path).unwrap().ino();
+        let err = Server::bind(&path).unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode_before);
+    }
+
+    #[tokio::test]
+    async fn second_bind_refused_while_first_holds_socket_then_restart_works() {
+        // The first holder never serves, so only the process-life lock can
+        // refuse the second bind here. After the first holder drops, its
+        // stale socket file must not block a restart bind (BREAD-89).
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breadd.sock");
+        let (first_listener, first_lock) = Server::bind(&path).unwrap();
+        let err = Server::bind(&path).unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+        drop((first_listener, first_lock));
+        let (_restarted_listener, _restarted_lock) = Server::bind(&path).unwrap();
     }
 }

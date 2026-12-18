@@ -50,6 +50,88 @@ async fn ping_and_state_dump_work() -> Result<()> {
 }
 
 #[tokio::test]
+async fn second_instance_refuses_without_stealing_socket_and_restart_recovers() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // A second breadd against the same scratch runtime must fail fast with
+    // an already running refusal, leave the first daemon bound to the
+    // same socket inode and answering ping, and a fresh instance must
+    // take over after the first is killed with its stale socket and lock
+    // files still in place (BREAD-89).
+    let mut harness = TestHarness::spawn()?;
+    harness.wait_until_ready().await?;
+    let ping = harness.send_request("ping", json!({})).await?;
+    assert_eq!(ping.get("ok").and_then(Value::as_bool), Some(true));
+
+    let socket_path = harness.socket_path().to_path_buf();
+    let inode_before = fs::metadata(&socket_path)?.ino();
+    let runtime_dir = harness._temp.path().join("runtime");
+    let config_home = harness._temp.path().join("config");
+    let home = harness._temp.path().join("home");
+
+    let stderr_path = harness._temp.path().join("second-instance.stderr");
+    let stderr_file = fs::File::create(&stderr_path)?;
+    let mut second = Command::new(env!("CARGO_BIN_EXE_breadd"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(stderr_file))
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = second.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            second.kill()?;
+            second.wait()?;
+            return Err(anyhow!("second breadd instance did not exit within 15s"));
+        }
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert!(
+        !status.success(),
+        "second instance should refuse to start, got {status}"
+    );
+    let stderr_text = fs::read_to_string(&stderr_path)?;
+    assert!(
+        stderr_text.contains("already running"),
+        "second instance stderr should explain the refusal, got: {stderr_text}"
+    );
+
+    // The first daemon is untouched: same socket inode, still answering.
+    assert_eq!(fs::metadata(&socket_path)?.ino(), inode_before);
+    let ping = harness.send_request("ping", json!({})).await?;
+    assert_eq!(ping.get("ok").and_then(Value::as_bool), Some(true));
+
+    // Restart flow: kill the first instance and leave its stale socket
+    // file and lock file behind. A fresh instance must recover on its
+    // own, with no manual cleanup.
+    harness.child.kill()?;
+    harness.child.wait()?;
+    assert!(
+        socket_path.exists(),
+        "stale socket file should remain after the kill"
+    );
+    harness.child = Command::new(env!("CARGO_BIN_EXE_breadd"))
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    harness.wait_until_ready().await?;
+    let ping = harness.send_request("ping", json!({})).await?;
+    assert_eq!(ping.get("ok").and_then(Value::as_bool), Some(true));
+
+    harness.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_method_returns_error() -> Result<()> {
     let harness = TestHarness::spawn()?;
     harness.wait_until_ready().await?;
