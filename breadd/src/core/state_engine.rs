@@ -123,13 +123,20 @@ impl StateHandle {
     }
 
     /// Wait until all previously queued state-engine commands have been applied.
-    pub async fn flush_module_statuses(&self) -> Result<()> {
+    /// Generic barrier: any fire-and-forget `set_*` followed by this is
+    /// read-your-write safe for a subsequent `state_dump`/`state_get`.
+    pub async fn flush(&self) -> Result<()> {
         let (ack, done) = tokio::sync::oneshot::channel();
         self.command_tx
             .send(StateCommand::Barrier { ack })
             .map_err(|_| anyhow::anyhow!("state engine command channel closed"))?;
         done.await
             .map_err(|_| anyhow::anyhow!("state engine dropped barrier response"))
+    }
+
+    /// Wait until all previously queued state-engine commands have been applied.
+    pub async fn flush_module_statuses(&self) -> Result<()> {
+        self.flush().await
     }
 
     /// Wipe the module registry and block until the state engine has applied
@@ -649,6 +656,11 @@ fn apply_event_to_state(state: &mut RuntimeState, event: &BreadEvent) {
             if let Some(battery) = event.data.get("battery_percent").and_then(Value::as_u64) {
                 state.power.battery_percent = Some(battery.min(100) as u8);
                 state.power.battery_low = battery <= 20;
+            }
+            // Only UPower battery events carry `charging`; sysfs snapshots
+            // leave the previous value untouched.
+            if let Some(charging) = event.data.get("charging").and_then(Value::as_bool) {
+                state.power.charging = Some(charging);
             }
         }
         "bread.profile.activated" => {
@@ -1184,6 +1196,47 @@ mod tests {
             &ev("bread.power.changed", json!({"battery_percent": 250u64})),
         );
         assert_eq!(state.power.battery_percent, Some(100));
+    }
+
+    #[test]
+    fn power_charging_flag_tracks_upower_battery_events() {
+        let mut state = RuntimeState::default();
+        // Sysfs-style events carry no `charging`: the flag starts unknown.
+        apply_event_to_state(
+            &mut state,
+            &ev("bread.power.ac.connected", json!({"ac_connected": true})),
+        );
+        assert!(state.power.ac_connected);
+        assert_eq!(state.power.charging, None);
+
+        // UPower battery event sets both the level and the flag.
+        apply_event_to_state(
+            &mut state,
+            &ev(
+                "bread.power.changed",
+                json!({"battery_percent": 96, "charging": true}),
+            ),
+        );
+        assert_eq!(state.power.battery_percent, Some(96));
+        assert_eq!(state.power.charging, Some(true));
+
+        // An event without `charging` (e.g. sysfs poll) leaves the flag alone.
+        apply_event_to_state(
+            &mut state,
+            &ev("bread.power.changed", json!({"battery_percent": 50})),
+        );
+        assert_eq!(state.power.battery_percent, Some(50));
+        assert_eq!(state.power.charging, Some(true));
+
+        // Unplugged and discharging clears it.
+        apply_event_to_state(
+            &mut state,
+            &ev(
+                "bread.power.battery.low",
+                json!({"battery_percent": 18, "charging": false}),
+            ),
+        );
+        assert_eq!(state.power.charging, Some(false));
     }
 
     // ─── apply_event_to_state: network ────────────────────────────────────

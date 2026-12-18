@@ -89,6 +89,12 @@ fn opts(dir: &Path) -> BuildOptions {
     o
 }
 
+#[cfg(unix)]
+fn mode_of(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
 #[test]
 fn report_contains_expected_sections_and_no_seeded_pii() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,6 +127,53 @@ fn report_contains_expected_sections_and_no_seeded_pii() {
 }
 
 #[test]
+fn stopped_markers_are_not_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut oldest = Marker::new(MarkerKind::Panic, 10);
+    oldest.message = Some("old panic".into());
+    s.record_marker("clip", oldest).unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Crash, 20))
+        .unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Freeze, 30))
+        .unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Recovered, 40))
+        .unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Panic, 41))
+        .unwrap();
+    // A second freeze, then the app ends while still frozen: the newest
+    // marker is a store-only stop. An unfiltered last-five selection would
+    // spend a slot on it and push the crash at t=20 out of the report.
+    s.record_marker("clip", Marker::new(MarkerKind::Freeze, 50))
+        .unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Stopped, 60))
+        .unwrap();
+
+    let p = build(&opts(dir.path())).unwrap();
+    let kinds: Vec<_> = p.report.markers.iter().map(|m| m.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            MarkerKind::Crash,
+            MarkerKind::Freeze,
+            MarkerKind::Recovered,
+            MarkerKind::Panic,
+            MarkerKind::Freeze,
+        ]
+    );
+    let times: Vec<_> = p.report.markers.iter().map(|m| m.t).collect();
+    assert_eq!(times, [20, 30, 40, 41, 50]);
+    assert!(p
+        .report
+        .markers
+        .iter()
+        .all(|m| m.kind != MarkerKind::Stopped));
+    // No other section of the serialized report may carry the kind either.
+    let text = String::from_utf8(p.bytes).unwrap();
+    assert!(!text.contains("stopped"), "{text}");
+}
+
+#[test]
 fn bytes_hash_verify_and_save_match() {
     let dir = tempfile::tempdir().unwrap();
     let _s = seeded_store(dir.path());
@@ -129,16 +182,51 @@ fn bytes_hash_verify_and_save_match() {
     let out = dir.path().join("report.json");
     p.save(&out).unwrap();
     assert_eq!(std::fs::read(&out).unwrap(), p.bytes);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    assert_eq!(mode_of(&out), 0o600);
     let parsed: Report = serde_json::from_slice(&p.bytes).unwrap();
     assert_eq!(parsed, p.report);
     let mut tampered = p.clone();
     tampered.bytes.push(b' ');
     assert!(!tampered.verify());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_of_a_fresh_path_is_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let _s = seeded_store(dir.path());
+    let p = build(&opts(dir.path())).unwrap();
+    let out = dir.path().join("fresh.json");
+    p.save(&out).unwrap();
+    assert_eq!(mode_of(&out), 0o600);
+    assert_eq!(std::fs::read(&out).unwrap(), p.bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_tightens_an_existing_files_mode_and_leaves_no_temp_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _s = seeded_store(dir.path());
+    let p = build(&opts(dir.path())).unwrap();
+    let out = dir.path().join("existing.json");
+    std::fs::write(&out, b"stale report\n").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(mode_of(&out), 0o644);
+
+    p.save(&out).unwrap();
+
+    assert_eq!(mode_of(&out), 0o600);
+    assert_eq!(std::fs::read(&out).unwrap(), p.bytes);
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
 }
 
 #[test]

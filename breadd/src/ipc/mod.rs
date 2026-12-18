@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch, RwLock};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::adapters::AdapterStatus;
 use crate::bugstore;
@@ -25,6 +25,9 @@ use crate::core::state_engine::StateHandle;
 use crate::lua::RuntimeHandle;
 use crate::module_host::ModuleHostRegistry;
 
+use connection_log::{ConnectionFailureLog, FailureLogDecision, PeerId};
+
+mod connection_log;
 mod module_host_bridge;
 
 /// The Bread Automation API version (Lua API surface + IPC methods + event
@@ -44,7 +47,13 @@ mod module_host_bridge;
 /// an app id.
 ///
 /// *Since 1.8.0*: breadbug's `bug.*` IPC methods and `bread.bug.*` events.
-const API_VERSION: &str = "1.8.0";
+///
+/// *Since 1.9.0*: observability introspection for breadscope:
+/// `subscriptions.list` (live Lua subscription registry with module, pattern,
+/// and dispatch counts), `trace.set` / `events.trace` (opt-in handler timing),
+/// so a GUI can show which modules a given event reached and how long each
+/// handler took without parsing Lua source or changing the hot path when off.
+const API_VERSION: &str = "1.9.0";
 
 #[derive(Clone)]
 pub struct Server {
@@ -71,6 +80,25 @@ pub struct Server {
     bug_store: Option<Arc<bread_bug::store::Store>>,
     /// Freeze watchdog fed by `bug.heartbeat`.
     bug_watchdog: Arc<crate::watchdog::Watchdog>,
+    /// Per-peer rate limiter for connection-level failures (a client that
+    /// connects and drops every couple of seconds must not warn every time).
+    connection_failures: Arc<std::sync::Mutex<ConnectionFailureLog>>,
+}
+
+/// Map `SO_PEERCRED` to a rate-limit key. A failure to read credentials is
+/// not fatal: the connection still serves normally, just under an unlabelled
+/// key.
+fn peer_id(cred: std::io::Result<tokio::net::unix::UCred>) -> PeerId {
+    match cred {
+        Ok(cred) => match cred.pid() {
+            Some(pid) => PeerId::Pid(pid),
+            None => PeerId::Uid {
+                uid: cred.uid(),
+                gid: cred.gid(),
+            },
+        },
+        Err(_) => PeerId::Unknown,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +148,7 @@ impl Server {
             hyprland: module_host_bridge::HyprlandBridge::new(),
             bug_store,
             bug_watchdog,
+            connection_failures: Arc::new(std::sync::Mutex::new(ConnectionFailureLog::default())),
             subscription_count,
             event_buffer,
             started_at: Instant::now(),
@@ -167,10 +196,13 @@ impl Server {
                 }
                 accept = listener.accept() => {
                     let (stream, _) = accept?;
+                    // Cheap peer identity for the failure log: SO_PEERCRED is
+                    // already available on the accepted socket.
+                    let peer = peer_id(stream.peer_cred());
                     let server = self.clone();
                     tokio::spawn(async move {
                         if let Err(err) = server.handle_connection(stream).await {
-                            warn!(error = %err, "ipc connection failed");
+                            server.log_connection_failure(peer, &err);
                         }
                     });
                 }
@@ -178,6 +210,44 @@ impl Server {
         }
 
         Ok(())
+    }
+
+    /// Log a connection-level failure, rate-limited per peer and error.
+    ///
+    /// The first failure always warns. An identical repeat from the same peer
+    /// within the interval goes to DEBUG with a running count, and the next
+    /// warning after the interval carries that count. Nothing is suppressed
+    /// for a different peer or a different error.
+    fn log_connection_failure(&self, peer: PeerId, err: &anyhow::Error) {
+        let decision = {
+            let mut log = self
+                .connection_failures
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            log.record(peer, &err.to_string(), Instant::now())
+        };
+
+        match decision {
+            FailureLogDecision::Warn { suppressed: 0 } => {
+                warn!(peer = %peer, error = %err, "ipc connection failed");
+            }
+            FailureLogDecision::Warn { suppressed } => {
+                warn!(
+                    peer = %peer,
+                    suppressed,
+                    error = %err,
+                    "ipc connection failed"
+                );
+            }
+            FailureLogDecision::Suppressed { suppressed } => {
+                debug!(
+                    peer = %peer,
+                    suppressed,
+                    error = %err,
+                    "ipc connection failed (repeat suppressed)"
+                );
+            }
+        }
     }
 
     async fn handle_connection(&self, stream: UnixStream) -> Result<()> {
@@ -284,6 +354,14 @@ impl Server {
                 let full = self.state_handle.state_dump().await;
                 Ok(full.get("modules").cloned().unwrap_or_else(|| json!([])))
             }
+            "subscriptions.list" => {
+                let entries = self
+                    .lua_runtime
+                    .subscriptions()
+                    .await
+                    .map_err(|err| (id.clone(), err.to_string()))?;
+                Ok(serde_json::to_value(entries).unwrap_or_else(|_| json!([])))
+            }
             "workflows.list" => {
                 let full = self.state_handle.state_dump().await;
                 Ok(full.get("workflows").cloned().unwrap_or_else(|| json!([])))
@@ -322,6 +400,14 @@ impl Server {
                 };
 
                 self.state_handle.set_profile(name.to_string());
+                // `set_profile` is fire-and-forget over the state-engine
+                // command channel while `state_dump` reads the shared state
+                // directly: without a barrier the immediate `state.dump`
+                // after this response can still see the previous profile.
+                // Flush so the response means the new profile is readable.
+                if let Err(e) = self.state_handle.flush().await {
+                    return Err((id, e.to_string()));
+                }
                 if self
                     .emit_tx
                     .send(BreadEvent::new(
@@ -458,6 +544,25 @@ impl Server {
                     .unwrap_or_default();
                 Ok(serde_json::to_value(replay).unwrap_or_else(|_| json!([])))
             }
+            "trace.set" => {
+                let enabled = req
+                    .params
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| (id.clone(), "missing enabled".to_string()))?;
+                self.lua_runtime.set_trace(enabled);
+                Ok(json!({ "enabled": enabled }))
+            }
+            "events.trace" => {
+                let since_ms = req
+                    .params
+                    .get("since_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60_000);
+                let event_id = req.params.get("event_id").and_then(Value::as_str);
+                let traces = self.lua_runtime.trace_snapshot(since_ms, event_id);
+                Ok(serde_json::to_value(traces).unwrap_or_else(|_| json!([])))
+            }
             "bug.log" => bugstore::ipc_log(self.bug_store.as_deref(), &req.params),
             "bug.logs" => bugstore::ipc_logs(self.bug_store.as_deref(), &req.params),
             "bug.marker" => bugstore::ipc_marker(self.bug_store.as_deref(), &req.params).map(
@@ -476,6 +581,7 @@ impl Server {
             ),
             "bug.status" => Ok(bugstore::ipc_status(self.bug_store.as_deref())),
             "bug.wipe" => bugstore::ipc_wipe(self.bug_store.as_deref(), &req.params),
+            "bug.reload" => bugstore::ipc_reload(self.bug_store.as_deref(), &self.bug_watchdog),
             _ => Err("unknown method".to_string()),
         };
 

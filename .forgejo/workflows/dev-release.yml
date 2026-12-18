@@ -10,6 +10,7 @@ on:
 jobs:
   build:
     runs-on: [self-hosted]
+    timeout-minutes: 90
     steps:
       - name: checkout
         shell: bash
@@ -44,6 +45,15 @@ jobs:
       - name: build
         run: cd "$BREAD_CI_JOB_DIR/src" && bash ci/build.sh cargo build --release --locked
 
+      # The GTK front end is its own workspace so the daemon build stays free
+      # of GTK headers. It is built with the same shared CI image, which has
+      # the GTK4 development packages, and lands in the same target cache.
+      - name: build breadbug GUI and launcher
+        run: cd "$BREAD_CI_JOB_DIR/src" && bash ci/build.sh cargo build --release --locked --manifest-path breadbug-gui/Cargo.toml
+
+      - name: build breadscope
+        run: cd "$BREAD_CI_JOB_DIR/src" && bash ci/build.sh cargo build --release --locked --manifest-path breadscope/Cargo.toml
+
       - name: test
         run: cd "$BREAD_CI_JOB_DIR/src" && bash ci/build.sh cargo test --release --locked --workspace
 
@@ -72,18 +82,55 @@ jobs:
           TS="$(date -u +%Y%m%d%H%M%S)"
           echo "VERSION=${MA}.${MI}.$((PA + 1))-dev.${TS}+${SHA}" >> "$GITHUB_ENV"
 
+      # BREAD-81 workaround: the shared artifact-only copyback skips a profile
+      # whose deps/ directory has been pruned from the cache, so the host
+      # checkout can end up with no target/release at all. Stage the known
+      # binaries from the most recent cached release dir before publishing.
+      - name: stage release binaries
+        run: |
+          set -euo pipefail
+          cd "$BREAD_CI_JOB_DIR/src"
+          mkdir -p target/release
+          roots=("${BREAD_CI_CACHE_ROOT:-$HOME/.cache/bread-ci}")
+          if [ -n "${BREAD_CI_HOST_CACHE:-}" ]; then
+            roots+=("$BREAD_CI_HOST_CACHE")
+          fi
+          release_dir="$(find "${roots[@]}" -type f -path '*/release/breadd' \
+            -printf '%T@ %h\n' 2>/dev/null | sort -nr | head -n1 | cut -d' ' -f2-)"
+          if [ -z "${release_dir}" ]; then
+            echo "::error::stage release binaries: no cached */release/breadd found under ${roots[*]}" >&2
+            exit 1
+          fi
+          echo "staging release binaries from ${release_dir}"
+          for bin in breadd bread bread-emit bread-module-host breadbug breadbug-gui breadbug-launch breadscope; do
+            cp -a "${release_dir}/${bin}" target/release/
+          done
+
+      # Debug symbols for breadbug, keyed by build-id, taken from the
+      # unstripped binaries (the strip happens in "prepare artifacts").
+      - name: publish debug symbols
+        run: |
+          cd "$BREAD_CI_JOB_DIR/src"
+          bash ci/publish-symbols.sh \
+            target/release/breadd target/release/bread target/release/bread-emit \
+            target/release/bread-module-host target/release/breadbug \
+            target/release/breadbug-gui target/release/breadbug-launch target/release/breadscope
+
       - name: prepare artifacts
         run: |
           set -euo pipefail
           PKG_DIR="/srv/breadway-dl/dev/bread/${VERSION}"
           mkdir -p "${PKG_DIR}"
-          for bin in breadd bread bread-emit bread-module-host; do
+          for bin in breadd bread bread-emit bread-module-host breadbug breadbug-gui breadbug-launch breadscope; do
             cp "$BREAD_CI_JOB_DIR/src/target/release/${bin}" "${PKG_DIR}/${bin}-x86_64"
             strip "${PKG_DIR}/${bin}-x86_64"
             sha256sum "${PKG_DIR}/${bin}-x86_64" | awk '{print $1}' \
               > "${PKG_DIR}/${bin}-x86_64.sha256"
           done
           cp "$BREAD_CI_JOB_DIR/src/packaging/systemd/breadd.service" "${PKG_DIR}/"
+          cp "$BREAD_CI_JOB_DIR/src/packaging/systemd/breadbug-status.service" "${PKG_DIR}/"
+          cp "$BREAD_CI_JOB_DIR/src/packaging/systemd/breadbug-status.timer" "${PKG_DIR}/"
+          cp "$BREAD_CI_JOB_DIR/src/breadscope/packaging/breadscope.desktop" "${PKG_DIR}/"
           cp "$BREAD_CI_JOB_DIR/src/LICENSE" "${PKG_DIR}/"
           cp "$BREAD_CI_JOB_DIR/src/bakery.toml" "${PKG_DIR}/bakery.toml"
           ln -sfn "${VERSION}" "/srv/breadway-dl/dev/bread/latest"

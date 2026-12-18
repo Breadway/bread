@@ -1,9 +1,9 @@
 # breadbug
 
 breadbug lets a user prepare a report about a bread app crash, freeze or
-misbehavior. The local capture, scrub, preview and file export are implemented;
-network upload and the intake service are not available in this build. Tracker:
-ECO-EP1 (design spec ECO-66).
+misbehavior. The local capture, scrub, preview, file export and opt-in upload
+client are implemented. The server-side intake service is not part of this
+repo. Tracker: ECO-EP1 (design spec ECO-66).
 
 ## What a user sees
 
@@ -16,12 +16,13 @@ ECO-EP1 (design spec ECO-66).
    scrubber replaced, a SHA-256 of the report, and the full text on request.
 5. They choose **save to file**, **send**, or **cancel**. Sending requires both
    `upload_enabled = true` and a separate explicit Send action. The setting is
-   false by default. In this build Send reports that upload is unavailable and
-   sends nothing; the design below describes the intended future upload.
+   false by default. When sending is off, nothing touches the network.
 
-The report is built once, serialized once and hashed; the preview and file
-export use those bytes. The current send guard verifies the hash but has no
-transport. Local `--save` writes mode 0600.
+The report is built once, serialized once and hashed; the preview, file export
+and upload all use those bytes. The client re-verifies the hash immediately
+before sending. Local `--save` writes mode 0600, replacing an existing file
+atomically. The interactive save asks before overwriting a file that is
+already there.
 
 ## Where data comes from
 
@@ -52,6 +53,38 @@ Configuration lives in `~/.config/bread/breadbug.toml` (`upload_enabled`,
 `excluded_apps`, `endpoint`, `watchdog_enabled`, `freeze_after_ms`, `[store]`
 limits).
 
+## Sending
+
+Sending needs `upload_enabled = true` in `breadbug.toml` (or `breadbug config
+upload on`); with it off, nothing in breadbug touches the network, including
+the queue, `history --refresh` and `delete`.
+
+* The endpoint must be https (plain http only for loopback) and redirects are
+  never followed.
+* The previewed bytes are sent unchanged with `X-Breadbug-Sha256`; the client
+  re-verifies the hash right before sending, and the server checks it too.
+* `X-Breadbug-Install` is a random 128-bit id kept in
+  `~/.local/state/bread/breadbug/install.json`, replaced every 30 days. There
+  is no account and no stable device identifier.
+* If the server is unreachable (network error, 429, 5xx) the exact bytes go to
+  an offline queue (at most 20) and are retried with exponential backoff up to
+  6 hours via `breadbug queue flush`. A report the server rejects is dropped.
+* A successful send returns a receipt and a deletion token, kept in
+  `history.jsonl` (0600). `breadbug delete <receipt>` removes it from the
+  server. An identical resend returns the original receipt.
+
+## Status and fix notifications
+
+`breadbug status` asks the server how the reports you sent are doing
+(`received`, `duplicate`, `investigating`, `fixed` in a version, `closed`),
+updates your history, and tells you when one is fixed in a version newer than
+the one you have installed. With `notify_fixed = true` in `breadbug.toml`
+(off by default, a bos-settings toggle) and `--notify` it also shows one
+desktop notification per fix. It only ever polls receipts you hold, never
+sends anything, and does nothing at all while sending is off. A daily user
+timer (`packaging/systemd/breadbug-status.timer`) runs it quietly; there is no
+push channel and no email.
+
 ## Freeze detection
 
 Apps send `bug.heartbeat` from their main loop. If heartbeats stop while the
@@ -63,9 +96,11 @@ daemon tick, so suspend/resume and display hotplug do not look like freezes.
 An exited process is forgotten, not reported. Nothing is ever killed.
 
 For a frozen app that is still running, `breadbug` can include a stack trace
-(function names and offsets only) if the user agrees (`--live-stack` or the
-prompt). The pid comes from the freeze marker and is re-checked to be a live
-`bread*` process before anything attaches.
+(module names, module-relative offsets and build ids only) if the user agrees
+(`--live-stack` or the prompt, plus a separate confirmation in the GUI). The
+pid and process identity come from the freeze marker and are re-checked
+immediately before attaching. Frames never include memory, registers,
+environment variables or a core dump.
 
 ## Scrubbing
 
@@ -121,13 +156,11 @@ Other v1 fields are explicitly limited to these shapes:
 * `journal`: strings from at most 150 `journalctl --user` lines for the selected
   app process names; each line is cut at 2048 bytes. Journal data is optional
   in the builder and is trimmed first to fit the report cap.
-* `live_stack`: array of frame records with the same frame shape as markers.
-  It is empty in the current CLI path: no live-process sampler or consent UI
-  supplies frames. Future capture may include only module, module-relative
-  offset, build-id and optional symbol, and only after a distinct, informed,
-  per-report user consent. It must never serialize process memory, registers,
-  environment variables, or a core dump. This is a design constraint, not a
-  currently implemented capture feature.
+* `live_stack`: array of frame records with the same frame shape as markers,
+  supplied only after a distinct, informed, per-report user consent. It may
+  include only module, module-relative offset, build-id and optional symbol.
+  It never serializes process memory, registers, environment variables or a
+  core dump.
 * `notes`: optional scrubbed string, truncated at 8 KiB UTF-8 bytes.
 * `redactions`: map from scrub category string to unsigned count.
 
@@ -135,29 +168,43 @@ Free-text scrubbing is best effort: it cannot know an arbitrary word is a
 name. Build-ids are exempt from long-hex redaction for symbolication. The
 preview exists so users can inspect the exact payload.
 
+## Windowed front end
+
+`breadbug-gui [--app ID]` is the GTK4 front end over the same
+`breadbug::session` code and the same report bytes as the terminal client. It
+shows the first-run notice, app picker, details, the exact report and the
+done/receipt page.
+
+`breadbug-launch [--app ID]` is the entry point for keybinds and notification
+actions. It runs `breadbug-gui` when `WAYLAND_DISPLAY` or `DISPLAY` is set and
+`breadbug` (the terminal client) otherwise. `--tty` forces the terminal client.
+`breadbug-gui` makes the same check itself, so running it from a text console
+hands off to `breadbug` instead of failing to open a display.
+
+The checkout can render every page without a desktop:
+`breadbug-gui/dev/walkthrough.sh OUT_DIR` starts an isolated Broadway display,
+drives the real window through all pages, and fails if any PNG is missing or
+too small to contain a page. It never touches the live session.
+
 ## Consent copy (intended user-facing copy)
 
-> Upload is off by default. Nothing is uploaded unless you turn on report
-> sending in settings and then choose **Send** for this report. Before sending,
-> review the exact report shown here; you can instead save it to a file or
-> cancel. A report may contain crash frames, recent scrubbed app and daemon
-> logs, event names with the listed safe fields, a limited set of system and
-> installed bread-app versions, journal lines, and any notes you add. Personal
-> information can remain if the scrubber misses it, so inspect the full report
-> and do not include secrets in notes. If live stack capture is offered, it is
-> a separate optional consent and includes frames only, never process memory.
->
-> When upload is implemented, the destination must be shown before confirmation:
-> `https://bugs.breadway.dev` (or the exact configured endpoint). The proposed
-> retention is raw reports for 90 days, then deletion; cluster metadata may be
-> retained without raw report content. A receipt should explain how to request
-> deletion. A receipt ID or deletion request is not a guarantee of immediate
-> erasure from backups, logs or already-derived cluster metadata; the service
-> must document those limits before launch.
+The text is `bread_bug::consent::CONSENT_TEXT`. It is shown once, before the
+first interactive `breadbug` session (Enter acknowledges and records it; `q`
+stops without recording, so it is shown again next time). The GUI,
+bos-settings and breadhelp reuse the same constant. In short:
 
-The endpoint and retention text above are ECO-66 design requirements, not a
-claim that an upload service exists. The present binary's configured default
-endpoint is `https://bugs.breadway.dev`, but it does not send data.
+> A report contains your app's recent log lines, crash frames, event names and
+> basic system facts such as OS, kernel, GPU driver and bread versions.
+> Personal values such as your name, home folder, hostname, IP addresses,
+> emails and tokens are replaced before anything is stored or shown. You can
+> read the whole report before deciding. Nothing is sent unless you choose
+> Send, and sending is off by default. You can save the report to a file
+> instead.
+
+The configured default endpoint is `https://bugs.breadway.dev`. Nothing is
+sent unless upload is enabled and the user chooses Send for that report, and
+`breadbug status` only polls receipts the user holds. The intake service and
+its retention controls are not part of this repo.
 
 ## Server trust boundaries and threat model (requirements, not current controls)
 
@@ -187,13 +234,14 @@ without retaining IPs in report records, global abuse/flood limits, request and
 concurrency caps, and a quarantine path for malformed/suspicious reports. A
 rotating identifier is not authentication and can be reset or spoofed; it must
 not be treated as proof of a unique person or device. These are launch
-requirements: this repo currently implements none of the network, edge, rate
-limit, install-id, isolated-store or symbol-store controls.
+requirements. This repo implements the client-side anonymous install-id and
+client receipt/deletion-token storage, not the network intake, edge, rate
+limit, isolated-store or symbol-store controls.
 
 Proposed retention is raw reports for 90 days with cluster metadata retained.
 Deletion by receipt must be designed to cover raw report copies and backups;
 state explicitly what cannot be removed, including derived cluster metadata.
-No deletion endpoint, receipt, retention enforcement, server validation,
+No server-side deletion endpoint, retention enforcement, server validation,
 server-side rescrubbing or triage UI is implemented in this repo.
 
 Threats to design for include oversize/decompression bombs, flooding, malformed

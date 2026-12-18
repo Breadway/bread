@@ -648,6 +648,10 @@ for the full list alongside the pre-existing methods.
 - Run `bread events` to see live normalized events.
 - Run `bread events --tree` *(Since: v1.5)* to render events as a causality tree instead of a flat stream: events that a Lua handler emitted via `bread.emit()` in reaction to another event are nested underneath it, following the `caused_by` chain (see [Dictionary: Event reference](#dictionary-event-reference)). Useful for untangling "why did this event fire" when several modules chain-react to each other.
 - Run `bread state` to see full runtime state as JSON.
+- Run `breadscope` for a desktop view of the same data: live events and causal
+  chains, matching subscriptions and handler timing, the interaction map,
+  runtime state, workflows, widgets, and adapter health. Tracing is enabled only
+  while the window is open; see `breadscope/README.md`.
 - Run `bread doctor` to check adapter and module health, including modules
   running with full, ungated `bread.*` access because they have no
   `permissions` declared.
@@ -1534,6 +1538,25 @@ Set to `false` to suppress the 10 legacy flat names above and emit only their `b
 | `bread.power.battery.full` | `{ battery_percent }` |
 | `bread.power.changed` | `{ ac_connected, battery_percent }` |
 
+Only one power source runs at a time: when the system bus is reachable,
+`breadd` uses the UPower D-Bus adapter and otherwise falls back to the
+sysfs poller, so AC and battery transitions are never reported twice.
+`power.device.changed` signals map onto the same events: a `line_power`
+device `Online` change emits `bread.power.ac.connected` /
+`bread.power.ac.disconnected`, and a battery device `Percentage` / `State`
+change emits the battery threshold events above (or `bread.power.changed`
+for mid-range levels, so `bread state power` keeps tracking between
+thresholds). UPower-derived battery events additionally carry `charging`
+(true while UPower reports `Charging`), and both carry `path` /
+`native_path` provenance for the originating D-Bus device. The composite
+`DisplayDevice` is intentionally ignored for state (concrete devices are
+authoritative), as is any device whose UPower `Type` is neither line
+power nor battery, or whose `battery_*` object path carries a peripheral
+marker (`hid`, `hidpp`, `mouse`, `keyboard`, `monitor`, `ups`,
+`bluetooth`), so peripheral batteries stay out of system state. An absent
+battery (`IsPresent` false) reports nothing
+rather than a stale 0%.
+
 #### Network
 
 | Event | Data |
@@ -1606,7 +1629,7 @@ Only units named in `[adapters.systemd] units = [...]` are watched: subscribing 
 
 #### Podman (containers)
 
-Degrades to simply not emitting if the `podman` binary isn't installed: no daemon startup dependency on it.
+Optional. When the `podman` binary is not on `PATH` the adapter is disabled once with a single informational log line and reported as `unavailable` by `bread doctor`, instead of failing and retrying on a backoff loop. A `podman` that exists but then fails (for example a stopped podman socket) still takes the normal error-and-retry path.
 
 | Event | Data |
 |-------|------|
@@ -1777,12 +1800,16 @@ Available methods:
 | `emit` | `event`, `data`, optional `source`, `kind` | Inject an event. Without `source`, builds a `BreadEvent` directly, tagged `Manual` *(Since: v1.5, previously tagged `System`; see below)*, for manually testing Lua handlers (this is what `bread emit <event>` and `bread-emit` use). Well-formed `bread.command.<known-app>.<verb>` is allowed on this path *(Since: v1.7)*; other reserved domains stay rejected. With `source` set to `terminal`/`git`/`remote`, or a registered sibling-app id (see [Namespaces](#namespaces)), builds a real `RawEvent` (requires `kind` too) that goes through the normalizer like any adapter. A sourced app may also publish a well-formed command to another known app. Any other `source` value is rejected: this is the anti-spoofing boundary that stops a socket client from forging e.g. `power`/`hyprland` events. |
 | `workflows.list` | none | List running/completed workflow instances and their step/status *(Since: v1.2)* |
 | `widgets.list` | none | List all registered widgets across every module *(Since: v1.3)* |
+| `subscriptions.list` | none | Snapshot the live Lua subscription registry: one entry per handler with `id`, `module`, `pattern`, `kind` (`event` or `state_watch`), `once`, `filtered`, `raw_kind`, `count`, `last_event`, and `last_at`. Counts and last-seen fields cover the current Lua runtime and reset on reload. *(Since: v1.9)* |
+| `trace.set` | `enabled` (bool) | Turn opt-in handler timing on or off. Off by default; disabling clears the recorded ring. Intended for short-lived observability clients such as breadscope, which enable it on start and disable it on exit. *(Since: v1.9)* |
+| `events.trace` | `since_ms` (default 60000), optional `event_id` | Handler invocations recorded while tracing is enabled: `event_id`, `event`, `module`, `pattern`, `duration_us`, `ok`, `at`. Newest last, capped at 1024 entries in memory. Empty when tracing is off or nothing has run since it was enabled. *(Since: v1.9)* |
 | `bug.log` | `app`, `msg`, optional `level`, `t` | Append one log line to breadbug's on-disk store, scrubbed on ingest. `app` must be a registered app id or `breadd`. Excluded apps store nothing and reply `{ stored: false }`. *(Since: v1.8)* |
 | `bug.logs` | `app`, `lines` (`[{msg, level?, t?}]`, at most 1000) | Batch form of `bug.log`. *(Since: v1.8)* |
 | `bug.marker` | `app`, `marker` (`kind` = `panic`/`crash`/`freeze`/`recovered`, optional `t`, `app_version`, `build_id`, `message`, `location`, `signal`, `frames`) | Record a crash or freeze marker (frames carry module, module-relative offset and GNU build-id only, never memory). Process identity fields are set only by breadd, not trusted from a client; identity and pid are removed from the report payload. On success the daemon publishes `bread.bug.<kind>`. *(Since: v1.8)* |
 | `bug.heartbeat` | `app`, `pid`, optional `interval_ms`, `stopping` | Liveness signal from an app's main loop for freeze detection. If heartbeats stop while the same process instance is alive (for longer than `freeze_after_ms`, default 15s, and four of the app's own intervals), breadd records a `freeze` marker and publishes `bread.bug.freeze`; a heartbeat from that same instance afterwards publishes `bread.bug.recovered`. A different process instance is never reported as recovery. `stopping: true` must include the announcing `pid` and only stops that same instance. Dead/replaced frozen instances close with a store-only `stopped` marker and do not publish recovery. Excluded apps are never tracked or published. If the store cannot persist a freeze, the event still publishes with `stored: false`. Detection pauses for ten seconds after power or monitor events and after a stalled daemon tick (suspend/resume), even if the bug store is unavailable. *(Since: v1.8)* |
 | `bug.status` | none | Whether the breadbug store is available, its disk usage, and per-app last marker. *(Since: v1.8)* |
 | `bug.wipe` | optional `app` | Delete one app's stored data, or the whole store when `app` is omitted. *(Since: v1.8)* |
+| `bug.reload` | none | Re-read `~/.config/bread/breadbug.toml` and apply its `excluded_apps` now; newly excluded apps have their stored data wiped. *(Since: v1.8)* |
 
 The breadbug store lives at `$XDG_STATE_HOME/bread/bugstore` (or
 `~/.local/state/bread/bugstore` when unset). Records are scrubbed before

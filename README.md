@@ -47,6 +47,8 @@ bread-cli/           CLI frontend: talks to breadd over a Unix socket
 bread-emit/          Tiny fire-and-forget IPC emitter (hooks / command bus)
 bread-module-host/   Out-of-process sandboxed Lua module runtime
 bread-shared/        Shared types: RawEvent, BreadEvent, AdapterSource
+breadscope/          GTK4 observability window: events, modules, interaction map
+breadbug-gui/        GTK4 front end for the bug reporter
 packaging/           systemd user service unit (bakery installs this)
 ```
 
@@ -56,6 +58,23 @@ The daemon is structured in four layers:
 - **Normalizer**: transforms raw adapter signals into semantic Bread events
 - **State engine**: maintains runtime state and dispatches events to subscribers
 - **Lua runtime**: loads your modules, registers handlers, executes automation
+
+---
+
+## Observing bread
+
+`breadscope` is a GTK4 window for seeing what the daemon is doing: live events
+with their `caused_by` chains, which modules subscribe to each event, exact
+handler timings while tracing is on, an interaction map of sources to event
+families to modules, runtime state, workflows, widgets, and adapter health.
+
+```bash
+breadscope
+```
+
+It reads the same local Unix socket as `bread`, opens no network listener, and
+does not edit state. See [breadscope/README.md](breadscope/README.md) for the
+views, keys, and the development harness.
 
 ---
 
@@ -255,10 +274,16 @@ exactly what would be sent first. See [docs/breadbug.md](docs/breadbug.md).
 
 ```bash
 breadbug                          # pick an app, review the report, save or send
+breadbug-launch                   # the same, in the GTK4 window when a display exists
+breadbug-launch --tty --app clip  # force the terminal client
 breadbug list                     # installed bread apps, recent problems first
 breadbug --app clip --dry-run     # print the exact report
 breadbug --app clip --save r.json # save it to a file; nothing is sent
 breadbug config upload on         # allow sending (off by default)
+breadbug history [--refresh]      # what you sent or saved, with receipts and status
+breadbug delete <receipt>         # delete a sent report from the server
+breadbug queue [flush|cancel|clear] # reports waiting for the network
+breadbug status [--notify]        # how your sent reports are doing; fixes you can update to
 ```
 
 ## Module system

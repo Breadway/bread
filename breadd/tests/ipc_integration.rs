@@ -2,16 +2,31 @@ mod common;
 
 use std::collections::HashMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::time::{sleep, timeout};
+
+/// Rewrite a config file the daemon re-reads on `bug.reload` atomically
+/// (temp file in the same directory, then rename). A plain `fs::write`
+/// truncates in place, so a daemon read landing between truncate and write
+/// sees an empty file, which parses as defaults (`excluded_apps = []`) and
+/// silently un-excludes the app under test. Same convention as
+/// `BugConfig::save_to`.
+fn write_config_atomically(path: &Path, content: &str) -> Result<()> {
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn ping_and_state_dump_work() -> Result<()> {
@@ -199,9 +214,9 @@ async fn emit_without_source_is_tagged_manual_not_system() -> Result<()> {
         .await?;
 
     let mut reader = BufReader::new(read_half).lines();
-    reader
-        .next_line()
-        .await?
+    timeout(Duration::from_secs(5), reader.next_line())
+        .await
+        .map_err(|_| anyhow!("timed out waiting for subscribe ack"))??
         .ok_or_else(|| anyhow!("missing subscribe ack"))?;
 
     // The subscribe ack is written to the client before the server task
@@ -309,9 +324,9 @@ async fn emit_with_known_app_source_routes_through_normalizer() -> Result<()> {
         .await?;
 
     let mut reader = BufReader::new(read_half).lines();
-    reader
-        .next_line()
-        .await?
+    timeout(Duration::from_secs(5), reader.next_line())
+        .await
+        .map_err(|_| anyhow!("timed out waiting for subscribe ack"))??
         .ok_or_else(|| anyhow!("missing subscribe ack"))?;
 
     harness
@@ -328,7 +343,10 @@ async fn emit_with_known_app_source_routes_through_normalizer() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut received: Option<Value> = None;
     while Instant::now() < deadline {
-        let Some(line) = reader.next_line().await? else {
+        let Some(line) = timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .map_err(|_| anyhow!("timed out waiting for bread.clip.copied"))??
+        else {
             break;
         };
         let event: Value = serde_json::from_str(&line)?;
@@ -546,6 +564,121 @@ async fn modules_list_returns_array() -> Result<()> {
 
     let result = harness.send_request("modules.list", json!({})).await?;
     assert!(result.is_array());
+
+    harness.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn subscriptions_list_reports_patterns_and_dispatch_counts() -> Result<()> {
+    let harness =
+        TestHarness::spawn_with_init("bread.on('bread.custom.probe', function(e) end)\n")?;
+    harness.wait_until_ready().await?;
+
+    let subs = harness
+        .send_request("subscriptions.list", json!({}))
+        .await?;
+    let entries = subs.as_array().expect("subscriptions.list is an array");
+    let probe = entries
+        .iter()
+        .find(|entry| entry.get("pattern").and_then(Value::as_str) == Some("bread.custom.probe"))
+        .expect("probe subscription is listed");
+    assert_eq!(probe.get("kind").and_then(Value::as_str), Some("event"));
+    assert_eq!(probe.get("count").and_then(Value::as_u64), Some(0));
+
+    harness
+        .send_request("emit", json!({"event": "bread.custom.probe", "data": {}}))
+        .await?;
+    sleep(Duration::from_millis(150)).await;
+
+    let subs = harness
+        .send_request("subscriptions.list", json!({}))
+        .await?;
+    let probe = subs
+        .as_array()
+        .expect("subscriptions.list is an array")
+        .iter()
+        .find(|entry| entry.get("pattern").and_then(Value::as_str) == Some("bread.custom.probe"))
+        .cloned()
+        .expect("probe subscription is still listed");
+    assert!(
+        probe.get("count").and_then(Value::as_u64).unwrap_or(0) >= 1,
+        "dispatch count should increment, got: {probe:?}"
+    );
+    assert_eq!(
+        probe.get("last_event").and_then(Value::as_str),
+        Some("bread.custom.probe")
+    );
+    assert!(probe.get("last_at").and_then(Value::as_u64).is_some());
+
+    harness.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn handler_trace_is_opt_in_and_reports_timing() -> Result<()> {
+    let harness =
+        TestHarness::spawn_with_init("bread.on('bread.custom.traced', function(e) end)\n")?;
+    harness.wait_until_ready().await?;
+
+    harness
+        .send_request("emit", json!({"event": "bread.custom.traced", "data": {}}))
+        .await?;
+    sleep(Duration::from_millis(100)).await;
+
+    let traces = harness
+        .send_request("events.trace", json!({"since_ms": 600_000}))
+        .await?;
+    assert!(
+        !traces
+            .as_array()
+            .expect("events.trace is an array")
+            .iter()
+            .any(|entry| entry.get("event").and_then(Value::as_str) == Some("bread.custom.traced")),
+        "tracing is off by default and must record nothing"
+    );
+
+    let set = harness
+        .send_request("trace.set", json!({"enabled": true}))
+        .await?;
+    assert_eq!(set.get("enabled").and_then(Value::as_bool), Some(true));
+
+    harness
+        .send_request("emit", json!({"event": "bread.custom.traced", "data": {}}))
+        .await?;
+    sleep(Duration::from_millis(150)).await;
+
+    let traces = harness
+        .send_request("events.trace", json!({"since_ms": 600_000}))
+        .await?;
+    let entry = traces
+        .as_array()
+        .expect("events.trace is an array")
+        .iter()
+        .find(|entry| entry.get("event").and_then(Value::as_str) == Some("bread.custom.traced"))
+        .cloned()
+        .expect("enabled tracing records the handler invocation");
+    assert_eq!(
+        entry.get("pattern").and_then(Value::as_str),
+        Some("bread.custom.traced")
+    );
+    assert_eq!(entry.get("ok").and_then(Value::as_bool), Some(true));
+    assert!(entry.get("event_id").and_then(Value::as_str).is_some());
+    assert!(entry.get("duration_us").and_then(Value::as_u64).is_some());
+
+    harness
+        .send_request("trace.set", json!({"enabled": false}))
+        .await?;
+    let traces = harness
+        .send_request("events.trace", json!({"since_ms": 600_000}))
+        .await?;
+    assert!(
+        traces
+            .as_array()
+            .expect("events.trace is an array")
+            .is_empty(),
+        "disabling tracing should clear the ring"
+    );
 
     harness.shutdown();
     Ok(())
@@ -978,7 +1111,7 @@ async fn event_stream_filter_excludes_non_matching_events() -> Result<()> {
 
     let mut reader = BufReader::new(read_half).lines();
     // Consume the ack line.
-    reader.next_line().await?;
+    common::next_line_bounded(&mut reader, "subscribe ack", Duration::from_secs(5)).await?;
 
     // Emit one matching and one non-matching event.
     harness
@@ -991,7 +1124,10 @@ async fn event_stream_filter_excludes_non_matching_events() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut matched = false;
     while Instant::now() < deadline {
-        let Some(line) = reader.next_line().await? else {
+        let Some(line) =
+            common::next_line_bounded(&mut reader, "matching event", Duration::from_secs(5))
+                .await?
+        else {
             break;
         };
         let event: Value = serde_json::from_str(&line)?;
@@ -1028,7 +1164,13 @@ async fn multiple_concurrent_clients_each_get_response() -> Result<()> {
                 .write_all(format!("{}\n", serde_json::to_string(&req)?).as_bytes())
                 .await?;
             let mut lines = BufReader::new(read_half).lines();
-            let line = lines.next_line().await?.ok_or_else(|| anyhow!("eof"))?;
+            let line = common::next_line_bounded(
+                &mut lines,
+                "concurrent ping response",
+                Duration::from_secs(60),
+            )
+            .await?
+            .ok_or_else(|| anyhow!("eof"))?;
             let parsed: Value = serde_json::from_str(&line)?;
             assert_eq!(
                 parsed.get("id").and_then(Value::as_str),
@@ -1070,8 +1212,7 @@ async fn events_stream_receives_emitted_events() -> Result<()> {
 
     let mut reader = BufReader::new(read_half).lines();
 
-    let ack = reader
-        .next_line()
+    let ack = common::next_line_bounded(&mut reader, "subscribe ack", Duration::from_secs(5))
         .await?
         .ok_or_else(|| anyhow!("missing subscribe ack"))?;
     let ack_json: Value = serde_json::from_str(&ack)?;
@@ -1096,7 +1237,9 @@ async fn events_stream_receives_emitted_events() -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut got = false;
     while Instant::now() < deadline {
-        let Some(line) = reader.next_line().await? else {
+        let Some(line) =
+            common::next_line_bounded(&mut reader, "event stream", Duration::from_secs(5)).await?
+        else {
             break;
         };
         let event: Value = serde_json::from_str(&line)?;
@@ -1152,8 +1295,7 @@ async fn event_causality_chain_threads_caused_by_across_handlers() -> Result<()>
         .await?;
 
     let mut reader = BufReader::new(read_half).lines();
-    let ack = reader
-        .next_line()
+    let ack = common::next_line_bounded(&mut reader, "subscribe ack", Duration::from_secs(5))
         .await?
         .ok_or_else(|| anyhow!("missing subscribe ack"))?;
     let ack_json: Value = serde_json::from_str(&ack)?;
@@ -1178,7 +1320,9 @@ async fn event_causality_chain_threads_caused_by_across_handlers() -> Result<()>
     let mut events: HashMap<String, Value> = HashMap::new();
     let deadline = Instant::now() + Duration::from_secs(5);
     while events.len() < 4 && Instant::now() < deadline {
-        let Some(line) = reader.next_line().await? else {
+        let Some(line) =
+            common::next_line_bounded(&mut reader, "event stream", Duration::from_secs(5)).await?
+        else {
             break;
         };
         let event: Value = serde_json::from_str(&line)?;
@@ -1720,9 +1864,9 @@ async fn bug_marker_is_stored_and_published_on_the_bus() -> Result<()> {
         .write_all(format!("{}\n", serde_json::to_string(&subscribe)?).as_bytes())
         .await?;
     let mut reader = BufReader::new(read_half).lines();
-    reader
-        .next_line()
-        .await?
+    timeout(Duration::from_secs(5), reader.next_line())
+        .await
+        .map_err(|_| anyhow!("timed out waiting for subscribe ack"))??
         .ok_or_else(|| anyhow!("missing subscribe ack"))?;
 
     let res = harness
@@ -1832,13 +1976,13 @@ async fn silent_app_with_live_process_is_reported_frozen_then_recovered() -> Res
         .write_all(format!("{}\n", serde_json::to_string(&subscribe)?).as_bytes())
         .await?;
     let mut reader = BufReader::new(read_half).lines();
-    reader
-        .next_line()
-        .await?
+    timeout(Duration::from_secs(5), reader.next_line())
+        .await
+        .map_err(|_| anyhow!("timed out waiting for subscribe ack"))??
         .ok_or_else(|| anyhow!("missing subscribe ack"))?;
 
     // A live breadclip-named child is the tracked app instance.
-    let mut child = harness.spawn_app_child("clip")?;
+    let mut child = harness.spawn_app_child("clip").await?;
     let pid = child.id();
     let beat = json!({ "app": "clip", "pid": pid, "interval_ms": 250 });
     harness.send_request("bug.heartbeat", beat.clone()).await?;
@@ -1874,7 +2018,7 @@ async fn dead_pid_and_clean_stop_never_report_a_freeze() -> Result<()> {
     harness.wait_until_ready().await?;
 
     // A breadclip-named process that has already exited and been reaped.
-    let mut child = harness.spawn_app_child("clip")?;
+    let mut child = harness.spawn_app_child("clip").await?;
     let dead_pid = child.id();
     child.kill()?;
     child.wait()?;
@@ -1884,7 +2028,7 @@ async fn dead_pid_and_clean_stop_never_report_a_freeze() -> Result<()> {
             json!({ "app": "clip", "pid": dead_pid, "interval_ms": 250 }),
         )
         .await?;
-    let mut pad = harness.spawn_app_child("pad")?;
+    let mut pad = harness.spawn_app_child("pad").await?;
     let pad_pid = pad.id();
     harness
         .send_request(
@@ -1916,6 +2060,82 @@ async fn dead_pid_and_clean_stop_never_report_a_freeze() -> Result<()> {
     pad.kill()?;
     pad.wait()?;
     harness.shutdown();
+    Ok(())
+}
+
+/// Regression for the intermittent `Text file busy` failure in
+/// `dead_pid_and_clean_stop_never_report_a_freeze`.
+///
+/// Each spawn must get its own copy path and close the write handle before
+/// exec. A shared path let one task truncate the binary another task was
+/// already running, which is ETXTBSY. Concurrent rounds make that old race
+/// easy to hit while the test itself asserts only what a correct harness
+/// guarantees.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_app_child_spawns_never_share_a_copy_path() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_path_buf();
+    for _ in 0..2 {
+        let mut tasks = Vec::new();
+        for _ in 0..12 {
+            let root = root.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut child = spawn_named_sleep(&root, "clip").await?;
+                // `Command::spawn` returns as the child crosses exec, so for
+                // a moment `/proc/<pid>/exe` can still resolve the forked
+                // parent. Poll briefly instead of assuming an instant switch.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let exe = fs::read_link(format!("/proc/{}/exe", child.id()));
+                    let name = exe
+                        .as_ref()
+                        .ok()
+                        .and_then(|exe| exe.file_name())
+                        .and_then(|name| name.to_str());
+                    if name == Some("breadclip") {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(anyhow!(
+                            "pid {} never ran breadclip (last exe: {:?})",
+                            child.id(),
+                            exe.map(|path| path.display().to_string())
+                        ));
+                    }
+                    sleep(Duration::from_millis(1)).await;
+                }
+                child.kill()?;
+                child.wait()?;
+                Ok::<(), anyhow::Error>(())
+            }));
+        }
+        for task in tasks {
+            task.await??;
+        }
+    }
+    Ok(())
+}
+
+/// The exec retry must turn a transient ETXTBSY into a successful spawn
+/// instead of failing the test. Holding a write handle makes the first exec
+/// fail deterministically; releasing it a few milliseconds later is exactly
+/// the window the real cross-test race leaves behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_waits_out_a_transient_text_file_busy() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let executable = temp.path().join("breadclip");
+    install_test_executable(Path::new("/usr/bin/sleep"), &executable)?;
+
+    let hold = fs::OpenOptions::new().write(true).open(&executable)?;
+    let release = tokio::spawn(async move {
+        sleep(Duration::from_millis(10)).await;
+        drop(hold);
+    });
+
+    let mut child = spawn_test_executable(&executable).await?;
+    release.await?;
+    child.kill()?;
+    child.wait()?;
     Ok(())
 }
 
@@ -1956,7 +2176,7 @@ async fn configured_excluded_app_never_tracks_or_publishes_a_freeze() -> Result<
         .write_all(format!("{}\n", serde_json::to_string(&subscribe)?).as_bytes())
         .await?;
     let mut reader = BufReader::new(read_half).lines();
-    reader.next_line().await?;
+    common::next_line_bounded(&mut reader, "bug event ack", Duration::from_secs(5)).await?;
     harness
         .send_request(
             "bug.heartbeat",
@@ -1989,10 +2209,10 @@ async fn frozen_dead_process_is_retired_and_next_instance_is_not_recovery() -> R
         .write_all(format!("{}\n", serde_json::to_string(&subscribe)?).as_bytes())
         .await?;
     let mut reader = BufReader::new(read_half).lines();
-    reader.next_line().await?;
+    common::next_line_bounded(&mut reader, "bug event ack", Duration::from_secs(5)).await?;
 
     // A real child whose executable matches the bread app.
-    let mut child = harness.spawn_app_child("clip")?;
+    let mut child = harness.spawn_app_child("clip").await?;
     let old_pid = child.id();
     harness
         .send_request(
@@ -2042,10 +2262,229 @@ async fn frozen_dead_process_is_retired_and_next_instance_is_not_recovery() -> R
     Ok(())
 }
 
+#[tokio::test]
+async fn bug_reload_applies_exclusions_and_wipes_newly_excluded_apps() -> Result<()> {
+    let harness = TestHarness::spawn()?;
+    harness.wait_until_ready().await?;
+    harness
+        .send_request("bug.log", json!({ "app": "clip", "msg": "stored before" }))
+        .await?;
+    let reader = bread_bug::store::Reader::open(harness.bugstore_root());
+    assert!(reader.apps().contains(&"clip".to_string()));
+
+    // The user excludes clip in settings, which rewrites breadbug.toml.
+    write_config_atomically(
+        &harness.config_home().join("bread/breadbug.toml"),
+        "excluded_apps = [\"clip\"]\n",
+    )?;
+    let res = harness.send_request("bug.reload", json!({})).await?;
+    assert_eq!(res["excluded"], json!(["clip"]));
+    assert!(
+        !reader.apps().contains(&"clip".to_string()),
+        "excluded app's data must be wiped"
+    );
+    let after = harness
+        .send_request("bug.log", json!({ "app": "clip", "msg": "after" }))
+        .await?;
+    assert_eq!(after["stored"], json!(false));
+    // other apps are unaffected
+    let other = harness
+        .send_request("bug.log", json!({ "app": "pad", "msg": "still ok" }))
+        .await?;
+    assert_eq!(other["stored"], json!(true));
+
+    harness.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn bug_reload_drops_an_excluded_app_from_freeze_tracking() -> Result<()> {
+    let harness = TestHarness::spawn_with_config_file("breadbug.toml", "freeze_after_ms = 200\n")?;
+    harness.wait_until_ready().await?;
+    let stream = UnixStream::connect(harness.socket_path()).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let subscribe =
+        json!({"id":"sub","method":"events.subscribe","params":{"filter":"bread.bug.*"}});
+    write_half
+        .write_all(format!("{}\n", serde_json::to_string(&subscribe)?).as_bytes())
+        .await?;
+    let mut reader = BufReader::new(read_half).lines();
+    common::next_line_bounded(&mut reader, "bug event ack", Duration::from_secs(5)).await?;
+
+    let mut child = harness.spawn_app_child("clip").await?;
+    let pid = child.id();
+    harness
+        .send_request(
+            "bug.heartbeat",
+            json!({"app":"clip", "pid":pid, "interval_ms":50}),
+        )
+        .await?;
+    let freeze = timeout(Duration::from_secs(8), reader.next_line())
+        .await??
+        .ok_or_else(|| anyhow!("no freeze event"))?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&freeze)?["event"],
+        json!("bread.bug.freeze")
+    );
+
+    // Exclude, then un-exclude. Reload must drop the tracked instance, so the
+    // next heartbeat starts fresh instead of reporting a recovery of a freeze
+    // the user just opted out of.
+    write_config_atomically(
+        &harness.config_home().join("bread/breadbug.toml"),
+        "excluded_apps = [\"clip\"]\nfreeze_after_ms = 200\n",
+    )?;
+    let res = harness.send_request("bug.reload", json!({})).await?;
+    assert_eq!(res["excluded"], json!(["clip"]));
+    write_config_atomically(
+        &harness.config_home().join("bread/breadbug.toml"),
+        "excluded_apps = []\nfreeze_after_ms = 200\n",
+    )?;
+    harness.send_request("bug.reload", json!({})).await?;
+
+    harness
+        .send_request(
+            "bug.heartbeat",
+            json!({"app":"clip", "pid":pid, "interval_ms":50}),
+        )
+        .await?;
+    let next = timeout(Duration::from_secs(8), reader.next_line())
+        .await??
+        .ok_or_else(|| anyhow!("no event after the post-reload heartbeat"))?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&next)?["event"],
+        json!("bread.bug.freeze"),
+        "a reload-excluded app must start fresh, not recover: {next}"
+    );
+
+    child.kill()?;
+    child.wait()?;
+    harness.shutdown();
+    Ok(())
+}
+
 struct TestHarness {
     _temp: TempDir,
     child: Child,
     socket_path: PathBuf,
+}
+
+/// How many times to retry a spawn that lost the transient "Text file busy"
+/// race. A concurrent `fork` (another test thread starting any process) can
+/// duplicate the write handle of an executable this task just copied, and
+/// `exec` then sees its target as still open for writing. The copy is fully
+/// written, flushed and closed before the exec attempt, so a bounded retry
+/// with a short backoff is enough for the duplicated handle to go away.
+const TEXT_FILE_BUSY_ATTEMPTS: u32 = 20;
+
+/// Gives every copied executable its own directory, even within one
+/// `TestHarness`, so no copy can truncate a binary another child is running.
+static SPAWN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Copy `source` to `dest`, flush the bytes, and close every write handle
+/// before returning. No caller can exec a file this function still has open
+/// for writing.
+fn install_test_executable(source: &Path, dest: &Path) -> Result<()> {
+    fs::copy(source, dest)?;
+    {
+        // `fs::copy` already closes its own descriptor, but make the
+        // write-then-close ordering explicit: an exec must never see this
+        // path open for writing.
+        let file = fs::OpenOptions::new().write(true).open(dest)?;
+        file.sync_all()?;
+    }
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+fn is_text_file_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy
+}
+
+/// Exec `executable`, retrying the transient "Text file busy" failure.
+///
+/// `fork` in another thread can briefly hold a duplicate of a write
+/// descriptor this process opened for the same file, and `exec` then sees its
+/// target as still open for writing. The copy is fully written, flushed and
+/// closed first, so a bounded retry with a short backoff lets the duplicated
+/// handle go away.
+async fn spawn_test_executable(executable: &Path) -> Result<Child> {
+    let mut attempt: u32 = 0;
+    loop {
+        let spawned = Command::new(executable)
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(mut child) => {
+                wait_for_child_exec(&mut child, executable).await?;
+                return Ok(child);
+            }
+            Err(err) if is_text_file_busy(&err) && attempt < TEXT_FILE_BUSY_ATTEMPTS => {
+                attempt += 1;
+                // 2 ms, 4 ms, 8 ms, 16 ms, then 32 ms per retry.
+                let millis = (2u64 << (attempt - 1).min(4)).min(50);
+                sleep(Duration::from_millis(millis)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "could not spawn {} after {attempt} Text file busy retries",
+                        executable.display()
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// A freshly forked child reports its parent's executable in `/proc` until the
+/// `execve` completes. The daemon decides which app owns a heartbeat by reading
+/// `/proc/<pid>/exe`, so a test that sends a heartbeat immediately after
+/// `spawn` can lose the race on a loaded builder and be rejected as the wrong
+/// executable. Return only once the kernel reports the child as running
+/// `executable`.
+async fn wait_for_child_exec(child: &mut Child, executable: &Path) -> Result<()> {
+    let expected = executable.to_path_buf();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(target) = fs::read_link(format!("/proc/{}/exe", child.id())) {
+            if target == expected {
+                return Ok(());
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(anyhow!(
+                "child exited with {status} before exec of {}",
+                expected.display()
+            ));
+        }
+        if Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(anyhow!(
+                "child {} did not exec {} within 10s",
+                child.id(),
+                expected.display()
+            ));
+        }
+        sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Copy `sleep` to a path whose basename is `bread<app>` and exec it.
+///
+/// Every call gets a private directory: an executable is never replaced or
+/// truncated while a previous child may still be running it.
+async fn spawn_named_sleep(root: &Path, app: &str) -> Result<Child> {
+    let sequence = SPAWN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let dir = root.join(format!("spawn-{sequence}"));
+    fs::create_dir_all(&dir)?;
+    let executable = dir.join(format!("bread{app}"));
+    install_test_executable(Path::new("/usr/bin/sleep"), &executable)?;
+    spawn_test_executable(&executable).await
 }
 
 impl TestHarness {
@@ -2244,6 +2683,10 @@ enabled = false
         Err(anyhow!("daemon did not become ready in time"))
     }
 
+    fn config_home(&self) -> PathBuf {
+        self._temp.path().join("config")
+    }
+
     async fn wait_for_initial_modules(&self) -> Result<()> {
         self.send_request("startup.ready", json!({})).await?;
         Ok(())
@@ -2261,15 +2704,8 @@ enabled = false
     /// A real process whose executable basename belongs to the requested
     /// bread app, so the daemon's `/proc/<pid>/exe` identity check is exercised
     /// rather than bypassed with the test runner's pid.
-    fn spawn_app_child(&self, app: &str) -> Result<Child> {
-        let executable = self._temp.path().join(format!("bread{app}"));
-        fs::copy("/usr/bin/sleep", &executable)?;
-        Ok(Command::new(executable)
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?)
+    async fn spawn_app_child(&self, app: &str) -> Result<Child> {
+        spawn_named_sleep(self._temp.path(), app).await
     }
 
     async fn send_request(&self, method: &str, params: Value) -> Result<Value> {
@@ -2286,10 +2722,17 @@ enabled = false
             .await?;
 
         let mut lines = BufReader::new(read_half).lines();
-        let line = lines
-            .next_line()
-            .await?
-            .ok_or_else(|| anyhow!("missing ipc response"))?;
+        // A wedged daemon must fail this test, not hold the shared cargo
+        // build lock and the CI runner forever (INFRA-100). 60s stays above
+        // module_host::READY_TIMEOUT (45s) so a slow out-of-process reload is
+        // not misreported as an IPC hang.
+        let line = common::next_line_bounded(
+            &mut lines,
+            &format!("ipc response for {method}"),
+            Duration::from_secs(60),
+        )
+        .await?
+        .ok_or_else(|| anyhow!("missing ipc response"))?;
         let parsed: Value = serde_json::from_str(&line)?;
 
         if let Some(err) = parsed.get("error").and_then(Value::as_str) {
@@ -2356,7 +2799,9 @@ enabled = false
             .write_all(format!("{}\n", serde_json::to_string(&subscribe)?).as_bytes())
             .await?;
         let mut reader = BufReader::new(read_half).lines();
-        let _ack = reader.next_line().await?;
+        let _ack =
+            common::next_line_bounded(&mut reader, "result event ack", Duration::from_secs(5))
+                .await?;
 
         self.send_request("emit", json!({ "event": "test.trigger", "data": {} }))
             .await?;
