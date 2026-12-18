@@ -139,8 +139,10 @@ impl StateHandle {
         self.flush().await
     }
 
-    /// Wipe the module registry and block until the state engine has applied
-    /// it. Call from the non-async Lua runtime thread only.
+    /// Clear the module registry and block until the state engine has applied
+    /// it, staging each module store as pending so a hot reload can restore
+    /// it (see the `ClearModules` handler). Call from the non-async Lua
+    /// runtime thread only.
     pub fn clear_modules(&self) {
         let (ack, done) = std::sync::mpsc::channel();
         if self
@@ -355,8 +357,29 @@ pub(crate) async fn handle_command(
         }
         StateCommand::ClearModules { ack } => {
             let mut guard = state.write().await;
-            guard.modules.clear();
+            // Hot reload must preserve each module's store (BREAD-77):
+            // Documentation.md promises `M.store` survives reload. Stage
+            // every drained module store as pending instead of dropping
+            // it. `module_store_get` checks pending first, so the reloaded
+            // instance's `on_load` reads its pre-reload values, and
+            // `SetModuleStatus` merges the pending store back into the
+            // module entry when its status is re-applied. A daemon restart
+            // still loses stores because `RuntimeState` starts empty.
+            //
+            // Pre-existing pending entries are dropped first: by the time
+            // a reload clears modules, any pending entry still present was
+            // never consumed by a status during the previous load cycle,
+            // so it belongs to a module that no longer exists. Dropping it
+            // here keeps a deleted module's store from resurrecting when
+            // a module with the same name is re-added in a later reload.
             guard.pending_module_stores.clear();
+            for module in std::mem::take(&mut guard.modules) {
+                if !module.store.is_empty() {
+                    guard
+                        .pending_module_stores
+                        .insert(module.name, module.store);
+                }
+            }
             drop(guard);
             let _ = ack.send(());
         }
