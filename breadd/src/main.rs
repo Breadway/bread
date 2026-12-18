@@ -21,8 +21,48 @@ use crate::core::normalizer::EventNormalizer;
 use crate::core::state_engine::{run_state_engine, StateHandle};
 use crate::core::types::RuntimeState;
 
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Run,
+    Version,
+    Help,
+}
+
+/// Parse daemon arguments before any config load or socket work. A bare
+/// `--version` probe must never start a second daemon (BREAD-78).
+fn parse_args<I>(args: I) -> std::result::Result<Cli, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let args: Vec<String> = args.into_iter().collect();
+    match args.as_slice() {
+        [] => Ok(Cli::Run),
+        [arg] if arg == "--version" || arg == "-V" => Ok(Cli::Version),
+        [arg] if arg == "--help" || arg == "-h" => Ok(Cli::Help),
+        [arg] => Err(format!(
+            "unknown argument '{arg}'\nUsage: breadd [--version|--help]"
+        )),
+        _ => Err("too many arguments\nUsage: breadd [--version|--help]".to_string()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    match parse_args(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
+        Ok(Cli::Version) => {
+            println!("breadd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(Cli::Help) => {
+            println!("Usage: breadd [--version|--help]\n\nStarts the Bread daemon. Takes no other arguments.");
+            return Ok(());
+        }
+        Ok(Cli::Run) => {}
+        Err(e) => {
+            eprintln!("breadd: {e}");
+            std::process::exit(2);
+        }
+    }
     let config = Config::load()?;
     let bug_config = bugstore::load_config();
     let bug_store = bugstore::open(&bug_config);
@@ -197,5 +237,37 @@ async fn wait_for_shutdown() {
     #[cfg(not(unix))]
     {
         let _ = ctrl_c.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_args, Cli};
+
+    fn parse(args: &[&str]) -> Result<Cli, String> {
+        parse_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn no_args_runs_the_daemon() {
+        assert_eq!(parse(&[]), Ok(Cli::Run));
+    }
+
+    #[test]
+    fn version_flags_short_circuit() {
+        assert_eq!(parse(&["--version"]), Ok(Cli::Version));
+        assert_eq!(parse(&["-V"]), Ok(Cli::Version));
+    }
+
+    #[test]
+    fn help_flags_short_circuit() {
+        assert_eq!(parse(&["--help"]), Ok(Cli::Help));
+        assert_eq!(parse(&["-h"]), Ok(Cli::Help));
+    }
+
+    #[test]
+    fn unknown_and_extra_args_are_rejected() {
+        assert!(parse(&["--bogus"]).is_err());
+        assert!(parse(&["--version", "extra"]).is_err());
     }
 }
