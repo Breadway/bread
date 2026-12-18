@@ -918,6 +918,92 @@ return M
     Ok(())
 }
 
+/// Regression test for BREAD-77: a store value written by an event handler
+/// after startup must still be visible to the reloaded instance's `on_load`
+/// after `modules.reload`, and must still be present in module state after
+/// the reload. The test above cannot catch the loss because its `on_load`
+/// rewrites the same keys on every load.
+#[tokio::test]
+async fn in_process_module_store_survives_hot_reload_into_on_load() -> Result<()> {
+    let module_lua = r#"
+local M = bread.module({ name = "store-reload-test", version = "1.0.0" })
+function M.on_load()
+    local seen = M.store.get("presence")
+    if seen ~= nil then
+        M.store.set("presence_seen_on_load", seen)
+    end
+end
+bread.on("test.trigger", function(event)
+    local state = event.data and event.data.state or "present"
+    M.store.set("presence", state)
+end)
+return M
+"#;
+    let harness = TestHarness::spawn_with_module("store-reload-test", None, module_lua)?;
+    harness.wait_until_ready().await?;
+    harness.wait_for_module_loaded("store-reload-test").await?;
+
+    harness
+        .send_request(
+            "emit",
+            json!({ "event": "test.trigger", "data": { "state": "present" } }),
+        )
+        .await?;
+
+    // Event dispatch is asynchronous: poll module state until the handler
+    // write is visible, then prove `on_load` has not run since (the seen
+    // key only appears when a later `on_load` reads the stored value).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let modules = harness
+            .send_request("state.get", json!({"key": "modules"}))
+            .await?;
+        let entry = modules
+            .as_array()
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|m| m.get("name").and_then(Value::as_str) == Some("store-reload-test"))
+            })
+            .cloned()
+            .ok_or_else(|| anyhow!("store-reload-test module missing: {modules}"))?;
+        if entry["store"]["presence"] == json!("present") {
+            assert!(
+                entry["store"].get("presence_seen_on_load").is_none(),
+                "on_load must not have observed presence before any reload: {entry}"
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("store write from event handler never became visible: {entry}");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    let reload = harness.send_request("modules.reload", json!({})).await?;
+    assert_eq!(reload["ok"], true);
+    let entry = reload["modules"]
+        .as_array()
+        .and_then(|modules| {
+            modules
+                .iter()
+                .find(|m| m.get("name").and_then(Value::as_str) == Some("store-reload-test"))
+        })
+        .ok_or_else(|| anyhow!("module missing after reload: {reload}"))?;
+    assert_eq!(entry["status"], "loaded");
+    assert_eq!(
+        entry["store"]["presence"],
+        json!("present"),
+        "store value written before reload was lost: {entry}"
+    );
+    assert_eq!(
+        entry["store"]["presence_seen_on_load"],
+        json!("present"),
+        "reloaded on_load did not observe the pre-reload store value: {entry}"
+    );
+    harness.shutdown();
+    Ok(())
+}
+
 /// An explicit `permissions = []` (present but empty) is a deliberate
 /// "baseline only" declaration, distinct from no manifest at all: it must
 /// scope the module down for real (no fs/exec/etc.) but must *not* trip the
