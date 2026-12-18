@@ -47,6 +47,9 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           for bin in breadd bread bread-emit bread-module-host breadbug breadbug-gui breadbug-launch breadscope; do
+            cp "target/release/${bin}" "dist/${bin}.unstripped"
+          done
+          for bin in breadd bread bread-emit bread-module-host breadbug breadbug-gui breadbug-launch breadscope; do
             cp "target/release/${bin}" "dist/${bin}-x86_64"
             strip "dist/${bin}-x86_64"
             sha256sum "dist/${bin}-x86_64" | awk '{print $1}' > "dist/${bin}-x86_64.sha256"

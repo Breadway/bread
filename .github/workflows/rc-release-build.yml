@@ -40,6 +40,17 @@ jobs:
       - name: test
         run: bash ci/build.sh cargo test --release --locked --workspace
 
+      - name: capture debug symbols
+        run: |
+          set -euo pipefail
+          mkdir -p symbols
+          cp target/release/breadd target/release/bread target/release/bread-emit target/release/bread-module-host target/release/breadbug target/release/breadbug-gui target/release/breadbug-launch target/release/breadscope symbols/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bread-symbols
+          path: symbols/
+
       - name: stage artifacts
         run: |
           set -euo pipefail
