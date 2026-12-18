@@ -44,6 +44,9 @@ pub fn app_for_package(pkg: &str) -> Option<String> {
     if pkg == "bread" {
         return Some(DAEMON_APP.to_string());
     }
+    if pkg == "bos-settings" {
+        return Some("settings".to_string());
+    }
     let id = pkg.strip_prefix("bread").unwrap_or(pkg);
     KNOWN_APPS.contains(&id).then(|| id.to_string())
 }
@@ -178,7 +181,7 @@ mod tests {
         assert_eq!(app_for_package("bread").as_deref(), Some(DAEMON_APP));
         assert_eq!(app_for_package("bakery").as_deref(), Some("bakery"));
         assert_eq!(app_for_package("bread-theme"), None);
-        assert_eq!(app_for_package("bos-settings"), None);
+        assert_eq!(app_for_package("bos-settings").as_deref(), Some("settings"));
         assert_eq!(app_for_package("breadnotanapp"), None);
     }
 

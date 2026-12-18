@@ -11,7 +11,7 @@
 /// (commands) namespaces.
 pub const KNOWN_APPS: &[&str] = &[
     "clip", "pad", "bar", "box", "lock", "mon", "paper", "search", "shot", "arr", "crumbs", "help",
-    "bakery", "cast", "cloud", "ram", "crust", "board",
+    "bakery", "cast", "cloud", "ram", "crust", "board", "settings",
 ];
 
 /// Daemon-internal domains that are reserved and can never be claimed as an
@@ -145,6 +145,7 @@ mod tests {
         assert!(is_known_app("ram"));
         assert!(is_known_app("crust"));
         assert!(is_known_app("board"));
+        assert!(is_known_app("settings"));
     }
 
     #[test]
