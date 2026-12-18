@@ -128,6 +128,8 @@ pub fn exe_matches_app(app: &str, exe: &str) -> bool {
     match app {
         "breadd" => name == "breadd",
         "bakery" => name == "bakery",
+        "pad" => name == "breadpad" || name == "breadpadd" || name == "breadman",
+        "settings" => name == "bos-settings",
         _ => name == format!("bread{app}") || name == format!("bread{app}d"),
     }
 }
@@ -238,6 +240,8 @@ mod tests {
         assert!(exe_matches_app("clip", "/usr/bin/breadclipd"));
         assert!(exe_matches_app("breadd", "/usr/bin/breadd"));
         assert!(exe_matches_app("bakery", "/usr/bin/bakery"));
+        assert!(exe_matches_app("pad", "/usr/bin/breadman"));
+        assert!(exe_matches_app("settings", "/usr/bin/bos-settings"));
         assert!(!exe_matches_app("pad", "/usr/bin/breadclip"));
         assert!(!exe_matches_app("pad", "/usr/bin/python3.14"));
         assert!(!exe_matches_app("pad", "/home/x/breadpad/python3"));
