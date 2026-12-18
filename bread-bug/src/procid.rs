@@ -130,6 +130,7 @@ pub fn exe_matches_app(app: &str, exe: &str) -> bool {
         "bakery" => name == "bakery",
         "pad" => name == "breadpad" || name == "breadpadd" || name == "breadman",
         "settings" => name == "bos-settings",
+        "help" => name == "breadhelp" || name == "breadhelpd" || name == "breadhelp-tour",
         _ => name == format!("bread{app}") || name == format!("bread{app}d"),
     }
 }
@@ -234,6 +235,23 @@ mod tests {
     }
 
     #[test]
+    fn help_app_matches_both_shipped_binaries() {
+        assert!(exe_matches_app("help", "/usr/bin/breadhelp"));
+        assert!(exe_matches_app("help", "/usr/bin/breadhelpd"));
+        assert!(exe_matches_app("help", "/usr/bin/breadhelp-tour"));
+        assert!(exe_matches_app("help", "/usr/bin/breadhelp-tour (deleted)"));
+    }
+
+    #[test]
+    fn help_app_rejects_lookalike_nested_and_cross_app_executables() {
+        assert!(!exe_matches_app("help", "/usr/bin/breadhelp-tour-extra"));
+        assert!(!exe_matches_app("help", "/usr/bin/breadhelper"));
+        assert!(!exe_matches_app("help", "/opt/breadhelp-tour/bin/help"));
+        assert!(!exe_matches_app("pad", "/usr/bin/breadhelp-tour"));
+        assert!(!exe_matches_app("help", "/usr/bin/breadpad"));
+    }
+
+    #[test]
     fn exe_is_tied_to_the_app() {
         assert!(exe_matches_app("pad", "/usr/bin/breadpad"));
         assert!(exe_matches_app("pad", "/usr/bin/breadpad (deleted)"));
@@ -242,6 +260,7 @@ mod tests {
         assert!(exe_matches_app("bakery", "/usr/bin/bakery"));
         assert!(exe_matches_app("pad", "/usr/bin/breadman"));
         assert!(exe_matches_app("settings", "/usr/bin/bos-settings"));
+        assert!(exe_matches_app("help", "/usr/bin/breadhelp-tour"));
         assert!(!exe_matches_app("pad", "/usr/bin/breadclip"));
         assert!(!exe_matches_app("pad", "/usr/bin/python3.14"));
         assert!(!exe_matches_app("pad", "/home/x/breadpad/python3"));
