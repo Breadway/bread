@@ -5,11 +5,9 @@ name: beta release build
 # the Forgejo rc-release build steps do. Build-only (no GitHub
 # Release, matching Forgejo rc); publishing stays on Forgejo in
 # the dual-run. The feature-branch trigger is temporary
-# verification scaffolding, removed before merge.
 on:
   push:
     tags: ["v*-rc.*"]
-    branches: ['feature/infra-327-release-builds']
   workflow_dispatch:
     inputs:
       version:

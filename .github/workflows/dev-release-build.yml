@@ -8,7 +8,7 @@ name: dev release build
 # removed before merge.
 on:
   push:
-    branches: ['main', 'feature/infra-327-release-builds']
+    branches: ['main']
   workflow_dispatch:
 
 permissions:
