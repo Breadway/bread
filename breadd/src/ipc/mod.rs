@@ -118,6 +118,37 @@ struct IpcResponse {
     error: Option<String>,
 }
 
+/// Probe an existing socket with the daemon `ping` method. Returns true only
+/// when a live daemon answers `{"ok": true}`, so a second instance refuses to
+/// replace a running daemon's socket (BREAD-78). A stale socket file (dead
+/// daemon) fails to connect or answer and reports false.
+fn daemon_answers_ping(socket_path: &std::path::Path) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+
+    let mut stream = match std::os::unix::net::UnixStream::connect(socket_path) {
+        Ok(stream) => stream,
+        Err(_) => return false,
+    };
+    let timeout = std::time::Duration::from_millis(500);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    if stream
+        .write_all(b"{\"id\":\"startup-probe\",\"method\":\"ping\",\"params\":{}}\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<Value>(&line)
+        .ok()
+        .and_then(|v| v.get("result").and_then(|r| r.get("ok")).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 impl Server {
     // Server::new legitimately requires all 10 fields; a builder pattern here would be
     // over-engineering for a single-call-site constructor.
@@ -164,6 +195,13 @@ impl Server {
         }
 
         if socket_path.exists() {
+            if daemon_answers_ping(socket_path) {
+                return Err(anyhow!(
+                    "breadd is already running: {} answers ping, refusing to replace its socket",
+                    socket_path.display()
+                ));
+            }
+            // Stale socket left by a dead daemon: safe to remove and bind.
             fs::remove_file(socket_path)?;
         }
 
@@ -664,5 +702,45 @@ mod tests {
         let client = UnixStream::connect(&path).await.unwrap();
         let (server, _) = listener.accept().await.unwrap();
         drop((client, server));
+    }
+
+    #[test]
+    fn stale_socket_file_does_not_answer_ping() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breadd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(listener);
+        assert!(path.exists());
+        assert!(!daemon_answers_ping(&path));
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_when_a_daemon_answers_ping() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("breadd.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let responder_path = path.clone();
+        let responder = std::thread::spawn(move || {
+            // Answer the explicit probe and the probe inside Server::bind.
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line);
+                    let _ = writer.write_all(
+                        b"{\"id\":\"startup-probe\",\"result\":{\"ok\":true}}\n",
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            let _ = responder_path;
+        });
+        assert!(daemon_answers_ping(&path));
+        let err = Server::bind(&path).unwrap_err();
+        assert!(err.to_string().contains("already running"), "{err}");
+        responder.join().unwrap();
     }
 }
