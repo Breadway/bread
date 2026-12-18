@@ -1768,7 +1768,7 @@ This is the checklist for adding a new sibling `bread*` application to the fabri
 
 ## Dictionary: IPC protocol
 
-The daemon exposes a Unix socket at `$XDG_RUNTIME_DIR/bread/breadd.sock`. Messages are newline-delimited JSON.
+The daemon exposes a Unix socket at `$XDG_RUNTIME_DIR/bread/breadd.sock`. Messages are newline-delimited JSON. The daemon is a singleton per socket path: it holds an exclusive flock on `breadd.sock.lock` beside the socket for its whole lifetime, and a second instance that finds the lock held (or a live process bound to the socket path) refuses to start with an `already running` error instead of replacing the socket. A stale socket left by a dead daemon is removed and rebound on the next start.
 
 Request:
 

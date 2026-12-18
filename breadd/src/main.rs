@@ -48,7 +48,11 @@ where
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match parse_args(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
+    match parse_args(
+        std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned()),
+    ) {
         Ok(Cli::Version) => {
             println!("breadd {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -92,7 +96,9 @@ async fn main() -> Result<()> {
 
     // Hosts spawned by initial Lua module loading connect only once. Bind
     // first so their connections can queue until the IPC server is polled.
-    let ipc_listener = ipc::Server::bind(&config.socket_path())?;
+    // The socket lock guard must live until process exit: dropping it
+    // releases the singleton flock (BREAD-89).
+    let (ipc_listener, _socket_lock) = ipc::Server::bind(&config.socket_path())?;
 
     let lua_runtime = lua::spawn_runtime(
         config.clone(),
