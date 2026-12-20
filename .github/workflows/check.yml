@@ -6,6 +6,8 @@ name: check
 # Fast-fail lint/test on short-lived work branches, before it ever reaches
 # main and triggers a dev-track release build.
 on:
+  pull_request:
+    branches: ['main']
   push:
     branches: ['feature/**', 'fix/**']
 
