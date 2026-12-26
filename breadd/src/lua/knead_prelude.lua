@@ -84,10 +84,20 @@ end
 
 -- Something done to a window that is not the one in use: go there and back.
 local function on_window(selector, stay, work)
-    local before = focused()
-    if selector then act("show", { window = need_window(selector).id }) end
+    local before, wanted = focused(), selector and need_window(selector).id
+    local space
+    for _, one in ipairs(stay and state().workspaces or {}) do
+        if one.active then space = math.tointeger(one.number) end
+    end
+    if wanted then act("show", { window = wanted }) end
     work()
-    if stay and before then act("show", { window = before }) end
+    if not stay then return end
+    -- The window itself may have been the one in front.
+    if before and wanted and before ~= wanted then
+        act("show", { window = before })
+    elseif space then
+        act("focus", { workspace = space })
+    end
 end
 
 local function on_focused(action)

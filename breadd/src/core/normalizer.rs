@@ -18,7 +18,7 @@ pub struct EventNormalizer {
     /// same plug-in are suppressed at the normalizer level.
     seen_devices: RwLock<HashMap<String, u64>>,
     /// Mirrors `[compat] legacy_hyprland_event_names` in `breadd.toml`. When
-    /// `true` (the default during the deprecation window), `normalize_hyprland`
+    /// `true` (the default), `normalize_hyprland`
     /// dual-emits both its legacy flat event names and their namespaced
     /// `bread.hyprland.*` equivalents. See `with_legacy_hyprland_event_names`.
     legacy_hyprland_event_names: bool,
@@ -296,7 +296,7 @@ impl EventNormalizer {
 
     /// Emits a Hyprland event under its namespaced `bread.hyprland.<rest>`
     /// name, always, plus, when `legacy_hyprland_event_names` is enabled
-    /// (the default during the deprecation window), a second `BreadEvent`
+    /// (the default), a second `BreadEvent`
     /// under the pre-namespace flat name (e.g. `bread.workspace.changed`).
     /// This is the single mechanism behind Workstream C: the two names carry
     /// identical `data`/`timestamp`/`source`, so a module can migrate to

@@ -276,6 +276,89 @@ kind = "lua_function"
 since = "1.0"
 
 # ---------------------------------------------------------------------------
+# Lua API: every compositor (compositor_tbl), and Knead alone (knead_tbl)
+
+[[entry]]
+name = "compositor"
+kind = "lua_table"
+since = "1.9"
+
+[[entry]]
+name = "compositor.name"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.active_window"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.windows"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.workspaces"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.monitors"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.focus"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.move"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.close"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.float"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.fullscreen"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.set_monitor"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "compositor.screens"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "knead"
+kind = "lua_table"
+since = "1.9"
+
+[[entry]]
+name = "knead.act"
+kind = "lua_function"
+since = "1.9"
+
+[[entry]]
+name = "knead.set"
+kind = "lua_function"
+since = "1.9"
+
+# ---------------------------------------------------------------------------
 # Lua API: Hyprland (hyprland_tbl)
 
 [[entry]]
@@ -670,6 +753,11 @@ since = "1.6"
 name = "module_host.status"
 kind = "ipc_method"
 since = "1.6"
+
+[[entry]]
+name = "module_host.compositor"
+kind = "ipc_method"
+since = "1.9"
 
 [[entry]]
 name = "module_host.hyprland_dispatch"

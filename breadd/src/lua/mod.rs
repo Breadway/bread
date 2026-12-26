@@ -28,6 +28,7 @@ use crate::core::types::{
 use crate::module_host::{self, ModuleHostOutcome, ModuleHostRegistry};
 use bread_shared::now_unix_ms;
 
+pub(crate) mod compositor;
 pub(crate) mod hyprland_compat;
 pub(crate) mod knead_compat;
 
@@ -1422,6 +1423,25 @@ impl LuaEngine {
         hyprland_tbl.set("on_raw", on_raw_fn)?;
         bread.set("hyprland", hyprland_tbl)?;
 
+        let compositor_tbl = self.lua.create_table()?;
+        compositor_tbl.set("name", self.compositor_fn("name")?)?;
+        compositor_tbl.set("active_window", self.compositor_fn("active_window")?)?;
+        compositor_tbl.set("windows", self.compositor_fn("windows")?)?;
+        compositor_tbl.set("workspaces", self.compositor_fn("workspaces")?)?;
+        compositor_tbl.set("monitors", self.compositor_fn("monitors")?)?;
+        compositor_tbl.set("focus", self.compositor_fn("focus")?)?;
+        compositor_tbl.set("move", self.compositor_fn("move")?)?;
+        compositor_tbl.set("close", self.compositor_fn("close")?)?;
+        compositor_tbl.set("float", self.compositor_fn("float")?)?;
+        compositor_tbl.set("fullscreen", self.compositor_fn("fullscreen")?)?;
+        compositor_tbl.set("set_monitor", self.compositor_fn("set_monitor")?)?;
+        compositor_tbl.set("screens", self.compositor_fn("screens")?)?;
+        bread.set("compositor", compositor_tbl)?;
+        let knead_tbl = self.lua.create_table()?;
+        knead_tbl.set("act", self.compositor_fn("knead.act")?)?;
+        knead_tbl.set("set", self.compositor_fn("knead.set")?)?;
+        bread.set("knead", knead_tbl)?;
+
         let modules = self.modules.clone();
         let module_decls = self.module_decls.clone();
         let current_module = self.current_module.clone();
@@ -2299,6 +2319,15 @@ impl LuaEngine {
             scoped_bread.set("hyprland", v)?;
         }
 
+        if granted.contains(&PermissionKind::Compositor)
+            || granted.contains(&PermissionKind::Hyprland)
+        {
+            for key in ["compositor", "knead"] {
+                let v: Value = real_bread.get(key)?;
+                scoped_bread.set(key, v)?;
+            }
+        }
+
         if granted.contains(&PermissionKind::Widget) {
             let v: Value = real_bread.get("widget")?;
             scoped_bread.set("widget", v)?;
@@ -2663,6 +2692,17 @@ impl LuaEngine {
                 let _ = entry.cancel_tx.send(true);
             }
         }
+    }
+
+    /// A function of `bread.compositor` or `bread.knead`: see `compositor`.
+    fn compositor_fn(&self, method: &'static str) -> Result<Function<'_>> {
+        Ok(self.lua.create_function(move |lua, args: Value| {
+            let args: JsonValue = lua.from_value(args)?;
+            let mut send = hyprland_compat::operation_sender();
+            let made = compositor::call(&mut send, method, &args)
+                .map_err(|e| LuaError::external(e.to_string()))?;
+            json_to_lua(lua, &made)
+        })?)
     }
 
     fn install_log_helpers(&self) -> Result<()> {

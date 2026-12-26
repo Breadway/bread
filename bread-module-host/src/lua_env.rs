@@ -26,6 +26,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use bread_shared::permissions::{COMPOSITOR_FUNCTIONS, KNEAD_FUNCTIONS};
 use bread_shared::{BreadEvent, ModulePermission, PermissionKind};
 use mlua::{Error as LuaError, Function, Lua, LuaSerdeExt, RegistryKey, Table, Value as LuaValue};
 use serde_json::{json, Value as JsonValue};
@@ -158,6 +159,7 @@ impl ModuleHostLua {
         Self::install_fs(&lua, &bread, cmd_tx.clone(), &granted)?;
         Self::install_exec(&lua, &bread, cmd_tx.clone(), &granted)?;
         Self::install_state(&lua, &bread, cmd_tx.clone(), &granted)?;
+        Self::install_compositor(&lua, &bread, cmd_tx.clone(), &granted)?;
         Self::install_hyprland(&lua, &bread, cmd_tx, &granted)?;
 
         lua.globals().set("bread", bread)?;
@@ -398,6 +400,41 @@ impl ModuleHostLua {
         })?;
         state_tbl.set("get", get_fn)?;
         bread.set("state", state_tbl)?;
+        Ok(())
+    }
+
+    /// `bread.compositor.*` and `bread.knead.*`, gated on `compositor` or
+    /// `hyprland`. breadd does the work, as for `bread.hyprland`.
+    fn install_compositor(
+        lua: &Lua,
+        bread: &Table,
+        cmd_tx: mpsc::Sender<IoCommand>,
+        granted: &HashSet<PermissionKind>,
+    ) -> Result<()> {
+        let either = [PermissionKind::Compositor, PermissionKind::Hyprland];
+        if !either.iter().any(|kind| granted.contains(kind)) {
+            return Ok(());
+        }
+        for (table, prefix, functions) in [
+            ("compositor", "", &COMPOSITOR_FUNCTIONS[..]),
+            ("knead", "knead.", &KNEAD_FUNCTIONS[..]),
+        ] {
+            let made = lua.create_table()?;
+            for name in functions {
+                let (tx, method) = (cmd_tx.clone(), format!("{prefix}{name}"));
+                made.set(
+                    *name,
+                    lua.create_function(move |lua, args: LuaValue| {
+                        let args: JsonValue = lua.from_value(args)?;
+                        let params = json!({ "method": method, "args": args });
+                        let result = call(&tx, "module_host.compositor", params, RPC_TIMEOUT)
+                            .map_err(LuaError::external)?;
+                        json_to_lua(lua, result.get("value").unwrap_or(&JsonValue::Null))
+                    })?,
+                )?;
+            }
+            bread.set(table, made)?;
+        }
         Ok(())
     }
 

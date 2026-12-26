@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::core::types::ModuleLoadState;
-use crate::lua::hyprland_compat;
+use crate::lua::{compositor, hyprland_compat};
 use crate::module_host::ModuleHostOutcome;
 
 use super::{IpcRequest, IpcResponse, Server, API_VERSION};
@@ -485,6 +485,9 @@ impl Server {
                     _ => Ok(json!({ "ok": false, "stdout": "" })),
                 }
             }
+            "module_host.compositor" => {
+                compositor_bridge(&self.hyprland, hyprland, &req.params, permissions).await
+            }
             method if method.starts_with(HYPRLAND_METHOD_PREFIX) => {
                 hyprland_bridge(&self.hyprland, hyprland, method, &req.params, permissions).await
             }
@@ -602,6 +605,7 @@ enum HyprlandOp {
     Keyword { key: String, value: String },
     Eval { expr: String },
     Query { request: &'static str },
+    Compositor { method: String, args: Value },
 }
 
 /// Validate a bridge call without touching the compositor. Parameters must
@@ -658,6 +662,9 @@ where
     F: FnMut(&str) -> anyhow::Result<String>,
 {
     match op {
+        HyprlandOp::Compositor { method, args } => compositor::call(&mut send, &method, &args)
+            .map(|value| json!({ "value": value }))
+            .map_err(|e| e.to_string()),
         HyprlandOp::Dispatch { cmd, args } => hyprland_compat::dispatch(&mut send, &cmd, &args)
             .map(|()| json!({ "ok": true }))
             .map_err(|e| e.to_string()),
@@ -705,7 +712,39 @@ async fn hyprland_bridge(
     }
 
     let op = parse_hyprland_op(method, params)?;
+    run_on_compositor(bridge, session, op).await
+}
 
+/// `bread.compositor` and `bread.knead`, for a module that was granted either
+/// `compositor` or `hyprland`.
+async fn compositor_bridge(
+    bridge: &HyprlandBridge,
+    session: &HyprlandSession,
+    params: &Value,
+    permissions: &[ModulePermission],
+) -> std::result::Result<Value, String> {
+    let granted = [PermissionKind::Compositor, PermissionKind::Hyprland];
+    if !permissions.iter().any(|p| granted.contains(&p.kind)) {
+        return Err("compositor not granted to this module".to_string());
+    }
+    if params.to_string().len() > HYPRLAND_MAX_FIELD_BYTES {
+        return Err(format!(
+            "the request is over the {HYPRLAND_MAX_FIELD_BYTES} byte limit"
+        ));
+    }
+    let method = params["method"].as_str().ok_or("missing method")?;
+    let op = HyprlandOp::Compositor {
+        method: method.to_string(),
+        args: params["args"].clone(),
+    };
+    run_on_compositor(bridge, session, op).await
+}
+
+async fn run_on_compositor(
+    bridge: &HyprlandBridge,
+    session: &HyprlandSession,
+    op: HyprlandOp,
+) -> std::result::Result<Value, String> {
     let _host_permit = session
         .host
         .clone()

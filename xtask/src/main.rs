@@ -141,6 +141,8 @@ const TABLE_VARS: &[(&str, &str)] = &[
     ("state_tbl", "state"),
     ("profile_tbl", "profile"),
     ("hyprland_tbl", "hyprland"),
+    ("compositor_tbl", "compositor"),
+    ("knead_tbl", "knead"),
     ("widget_tbl", "widget"),
     ("machine_tbl", "machine"),
     ("fs_tbl", "fs"),

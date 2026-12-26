@@ -87,9 +87,28 @@ pub(crate) fn request(socket: &Path, request: &str, deadline: &Deadline) -> Resu
             Err(why) => why.to_string(),
         });
     }
+    // From `bread.knead`, already checked.
+    for (name, field) in [("knead/act ", "do"), ("knead/set ", "set")] {
+        let Some(args) = request.strip_prefix(name) else {
+            continue;
+        };
+        let args: Value = serde_json::from_str(args)?;
+        let request = if field == "set" {
+            json!({ "request": "set", "values": args })
+        } else {
+            let mut action = args;
+            action["request"] = json!("do");
+            action
+        };
+        return Ok(match ask(socket, &request, deadline) {
+            Ok(_) => "ok".to_string(),
+            Err(why) => why.to_string(),
+        });
+    }
     let state = || ask(socket, &json!({ "request": "state" }), deadline);
     let monitors = || ask(socket, &json!({ "request": "monitors" }), deadline);
     let answer = match request {
+        "j/version" => json!({ "compositor": "knead" }),
         "j/activewindow" => active_window(&state()?),
         "j/clients" => clients(&state()?),
         "j/workspaces" => workspaces(&state()?),
@@ -348,6 +367,8 @@ mod tests {
             one("hl.dsp.dpms({ action = 'off' })"),
             [json!({ "request": "screens", "on": false })]
         );
+        let by_event = one("hl.dsp.focus({ window = 'address:10' })");
+        assert_eq!(by_event[0]["window"], 16, "events leave out the 0x");
         let silent =
             one("hl.dsp.window.move({ workspace = '3', follow = false, window = 'address:0x10' })");
         let actions: Vec<_> = silent.iter().map(|a| a["action"].clone()).collect();

@@ -355,6 +355,13 @@ fn classify_call_site(
         other if other == "machine" || other.starts_with("machine.") => {
             (PermissionKind::Machine, None, None)
         }
+        other
+            if ["compositor", "knead"]
+                .iter()
+                .any(|name| other.split('.').next() == Some(name)) =>
+        {
+            (PermissionKind::Compositor, None, None)
+        }
         other if other == "hyprland" || other.starts_with("hyprland.") => {
             (PermissionKind::Hyprland, None, None)
         }

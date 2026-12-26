@@ -83,6 +83,8 @@ impl FakeHyprland {
             "eval bogus(" => "error: syntax error near end of input".into(),
             "j/monitors" => r#"[{"name":"DP-1"}]"#.into(),
             "j/activewindow" => r#"{"class":"kitty"}"#.into(),
+            "j/version" => r#"{"version":"0.57.2"}"#.into(),
+            "eval hl.dispatch(hl.dsp.focus({ workspace = '3' }))" => "ok".into(),
             other => format!("unexpected request: {other}"),
         }
     }
@@ -425,5 +427,50 @@ async fn module_without_the_permission_has_no_hyprland_and_cannot_reach_it() -> 
         "nothing may reach the compositor: {:?}",
         h.hyprland.requests()
     );
+    Ok(())
+}
+
+const COMPOSITOR_MANIFEST: &str = r#"
+name = "compositor-only"
+
+[[permissions]]
+type = "compositor"
+"#;
+
+const COMPOSITOR_LUA: &str = r#"
+local M = bread.module({ name = "compositor-only", version = "1.0.0" })
+
+bread.on("test.trigger", function()
+    local escaped = pcall(bread.compositor.focus, { workspace = "3' }) hl.dsp.exec_cmd('true') --" })
+    local ran = pcall(bread.knead.act, { action = "exec", command = "true" })
+    bread.emit("test.compositor_result", {
+        name = bread.compositor.name(),
+        focused = bread.compositor.focus({ workspace = 3 }),
+        escaped = escaped,
+        ran = ran,
+        hyprland_is_nil = bread.hyprland == nil,
+        exec_is_nil = bread.exec == nil,
+    })
+end)
+
+return M
+"#;
+
+#[tokio::test]
+async fn compositor_alone_moves_windows_but_runs_nothing() -> Result<()> {
+    let h = Harness::spawn(&[("compositor-only", COMPOSITOR_MANIFEST, COMPOSITOR_LUA)])?;
+    h.wait_until_ready().await?;
+    h.wait_for_module_loaded("compositor-only").await?;
+
+    let data = h.trigger_and_collect("test.compositor_result").await?;
+    assert_eq!(data["name"], json!("hyprland"), "{data}");
+    assert_eq!(data["focused"], json!(true), "{data}");
+    assert_eq!(data["escaped"], json!(false), "{data}");
+    assert_eq!(data["ran"], json!(false), "{data}");
+    assert_eq!(data["hyprland_is_nil"], json!(true));
+    assert_eq!(data["exec_is_nil"], json!(true));
+
+    let requests = h.hyprland.requests();
+    assert!(!requests.iter().any(|r| r.contains("exec")), "{requests:?}");
     Ok(())
 }

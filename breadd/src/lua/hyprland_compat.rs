@@ -470,7 +470,7 @@ fn join_cmd(cmd: &str, args: &str) -> String {
 }
 
 /// Quote `s` as a single-quoted Lua string literal.
-fn lua_str(s: &str) -> String {
+pub(super) fn lua_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
