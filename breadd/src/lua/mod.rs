@@ -28,240 +28,9 @@ use crate::core::types::{
 use crate::module_host::{self, ModuleHostOutcome, ModuleHostRegistry};
 use bread_shared::now_unix_ms;
 
+pub(crate) mod compositor;
 pub(crate) mod hyprland_compat;
-
-#[cfg(test)]
-mod module_store_tests {
-    use super::*;
-    use crate::core::state_engine::StateCommand;
-
-    #[test]
-    fn store_write_during_on_load_is_not_visible_as_loaded_until_status_arrives() {
-        let state = Arc::new(RwLock::new(RuntimeState::default()));
-        module_store_set(
-            &state,
-            "legacy-test",
-            "fs_present".into(),
-            JsonValue::Bool(true),
-        );
-
-        let before = state.try_read().expect("state is unlocked");
-        assert!(
-            before.modules.is_empty(),
-            "in-progress module must not be exposed as loaded"
-        );
-        assert_eq!(
-            before.pending_module_stores["legacy-test"]["fs_present"],
-            JsonValue::Bool(true)
-        );
-        drop(before);
-
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = StateHandle::new(state.clone(), tx);
-        handle.set_module_status_ex(
-            "legacy-test".into(),
-            ModuleLoadState::Loaded,
-            None,
-            false,
-            true,
-        );
-        let cmd = rx.try_recv().expect("status command queued");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut subscriptions = crate::core::subscriptions::SubscriptionTable::default();
-            let mut watches = HashMap::new();
-            let count = Arc::new(AtomicU64::new(0));
-            crate::core::state_engine::handle_command(
-                cmd,
-                &state,
-                &mut subscriptions,
-                &mut watches,
-                &count,
-            )
-            .await;
-        });
-
-        let after = state.try_read().expect("state is unlocked");
-        let module = after
-            .modules
-            .iter()
-            .find(|m| m.name == "legacy-test")
-            .unwrap();
-        assert!(matches!(module.status, ModuleLoadState::Loaded));
-        assert!(module.ungated);
-        assert_eq!(module.store["fs_present"], JsonValue::Bool(true));
-        assert!(after.pending_module_stores.is_empty());
-    }
-
-    #[test]
-    fn clear_modules_stages_store_as_pending_for_reloaded_on_load() {
-        use crate::core::types::ModuleStatus;
-
-        let state = Arc::new(RwLock::new(RuntimeState::default()));
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let mut subscriptions = crate::core::subscriptions::SubscriptionTable::default();
-            let mut watches = HashMap::new();
-            let count = Arc::new(AtomicU64::new(0));
-
-            {
-                let mut guard = state.write().await;
-                guard.modules.push(ModuleStatus {
-                    name: "survivor".into(),
-                    status: ModuleLoadState::Loaded,
-                    last_error: None,
-                    builtin: false,
-                    store: HashMap::from([(
-                        "presence".to_string(),
-                        JsonValue::String("present".into()),
-                    )]),
-                    ungated: true,
-                });
-                // Stale pending from a module that never re-registered in a
-                // previous cycle: the next clear must drop it, not stage it.
-                guard.pending_module_stores.insert(
-                    "ghost".into(),
-                    HashMap::from([("old".to_string(), JsonValue::String("haunt".into()))]),
-                );
-            }
-
-            let (ack, _done) = std::sync::mpsc::channel();
-            crate::core::state_engine::handle_command(
-                StateCommand::ClearModules { ack },
-                &state,
-                &mut subscriptions,
-                &mut watches,
-                &count,
-            )
-            .await;
-
-            {
-                let guard = state.read().await;
-                assert!(guard.modules.is_empty(), "clear must empty the registry");
-                assert!(
-                    !guard.pending_module_stores.contains_key("ghost"),
-                    "stale pending for a non-existent module must be dropped"
-                );
-            }
-            assert_eq!(
-                module_store_get(&state, "survivor", "presence"),
-                Some(JsonValue::String("present".into())),
-                "reloaded on_load must read the staged pre-reload value"
-            );
-
-            // The module is deleted before the next reload: no status is
-            // ever applied for it, so the following clear drops the staged
-            // store instead of resurrecting it later.
-            let (ack, _done) = std::sync::mpsc::channel();
-            crate::core::state_engine::handle_command(
-                StateCommand::ClearModules { ack },
-                &state,
-                &mut subscriptions,
-                &mut watches,
-                &count,
-            )
-            .await;
-            assert_eq!(module_store_get(&state, "survivor", "presence"), None);
-            assert!(state.read().await.pending_module_stores.is_empty());
-
-            // Full cycle: an entry present at clear time stages its store,
-            // and that staged store merges back into the entry when the
-            // module status is re-applied after reload.
-            {
-                let mut guard = state.write().await;
-                guard.modules.push(ModuleStatus {
-                    name: "survivor".into(),
-                    status: ModuleLoadState::Loaded,
-                    last_error: None,
-                    builtin: false,
-                    store: HashMap::from([(
-                        "presence".to_string(),
-                        JsonValue::String("present".into()),
-                    )]),
-                    ungated: true,
-                });
-            }
-            let (ack, _done) = std::sync::mpsc::channel();
-            crate::core::state_engine::handle_command(
-                StateCommand::ClearModules { ack },
-                &state,
-                &mut subscriptions,
-                &mut watches,
-                &count,
-            )
-            .await;
-            crate::core::state_engine::handle_command(
-                StateCommand::SetModuleStatus {
-                    name: "survivor".into(),
-                    status: ModuleLoadState::Loaded,
-                    last_error: None,
-                    builtin: false,
-                    ungated: true,
-                },
-                &state,
-                &mut subscriptions,
-                &mut watches,
-                &count,
-            )
-            .await;
-            let guard = state.read().await;
-            let module = guard
-                .modules
-                .iter()
-                .find(|m| m.name == "survivor")
-                .expect("status must re-add the module entry");
-            assert_eq!(
-                module.store.get("presence"),
-                Some(&JsonValue::String("present".into()))
-            );
-            assert!(guard.pending_module_stores.is_empty());
-        });
-    }
-
-    #[test]
-    fn flush_module_statuses_reports_closed_channel_and_dropped_ack() {
-        let state = Arc::new(RwLock::new(RuntimeState::default()));
-        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
-        drop(closed_rx);
-        let closed = StateHandle::new(state.clone(), closed_tx);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let closed_err = rt
-            .block_on(closed.flush_module_statuses())
-            .expect_err("closed command channel must fail the barrier");
-        assert!(closed_err
-            .to_string()
-            .contains("state engine command channel closed"));
-
-        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
-        let dropped = StateHandle::new(state, drop_tx);
-        let (result_tx, result_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(dropped.flush_module_statuses());
-            result_tx
-                .send(result.map_err(|err| err.to_string()))
-                .unwrap();
-        });
-        let StateCommand::Barrier { ack } = drop_rx.blocking_recv().unwrap() else {
-            panic!("expected state-engine barrier");
-        };
-        drop(ack);
-        let dropped_err = result_rx
-            .recv()
-            .unwrap()
-            .expect_err("dropped ack must fail");
-        assert!(dropped_err.contains("state engine dropped barrier response"));
-    }
-}
+pub(crate) mod knead_compat;
 
 pub enum LuaMessage {
     Event {
@@ -1421,6 +1190,25 @@ impl LuaEngine {
         hyprland_tbl.set("on_raw", on_raw_fn)?;
         bread.set("hyprland", hyprland_tbl)?;
 
+        let compositor_tbl = self.lua.create_table()?;
+        compositor_tbl.set("name", self.compositor_fn("name")?)?;
+        compositor_tbl.set("active_window", self.compositor_fn("active_window")?)?;
+        compositor_tbl.set("windows", self.compositor_fn("windows")?)?;
+        compositor_tbl.set("workspaces", self.compositor_fn("workspaces")?)?;
+        compositor_tbl.set("monitors", self.compositor_fn("monitors")?)?;
+        compositor_tbl.set("focus", self.compositor_fn("focus")?)?;
+        compositor_tbl.set("move", self.compositor_fn("move")?)?;
+        compositor_tbl.set("close", self.compositor_fn("close")?)?;
+        compositor_tbl.set("float", self.compositor_fn("float")?)?;
+        compositor_tbl.set("fullscreen", self.compositor_fn("fullscreen")?)?;
+        compositor_tbl.set("set_monitor", self.compositor_fn("set_monitor")?)?;
+        compositor_tbl.set("screens", self.compositor_fn("screens")?)?;
+        bread.set("compositor", compositor_tbl)?;
+        let knead_tbl = self.lua.create_table()?;
+        knead_tbl.set("act", self.compositor_fn("knead.act")?)?;
+        knead_tbl.set("set", self.compositor_fn("knead.set")?)?;
+        bread.set("knead", knead_tbl)?;
+
         let modules = self.modules.clone();
         let module_decls = self.module_decls.clone();
         let current_module = self.current_module.clone();
@@ -2298,6 +2086,15 @@ impl LuaEngine {
             scoped_bread.set("hyprland", v)?;
         }
 
+        if granted.contains(&PermissionKind::Compositor)
+            || granted.contains(&PermissionKind::Hyprland)
+        {
+            for key in ["compositor", "knead"] {
+                let v: Value = real_bread.get(key)?;
+                scoped_bread.set(key, v)?;
+            }
+        }
+
         if granted.contains(&PermissionKind::Widget) {
             let v: Value = real_bread.get("widget")?;
             scoped_bread.set("widget", v)?;
@@ -2662,6 +2459,17 @@ impl LuaEngine {
                 let _ = entry.cancel_tx.send(true);
             }
         }
+    }
+
+    /// A function of `bread.compositor` or `bread.knead`: see `compositor`.
+    fn compositor_fn(&self, method: &'static str) -> Result<Function<'_>> {
+        Ok(self.lua.create_function(move |lua, args: Value| {
+            let args: JsonValue = lua.from_value(args)?;
+            let mut send = hyprland_compat::operation_sender();
+            let made = compositor::call(&mut send, method, &args)
+                .map_err(|e| LuaError::external(e.to_string()))?;
+            json_to_lua(lua, &made)
+        })?)
     }
 
     fn install_log_helpers(&self) -> Result<()> {
@@ -3881,7 +3689,8 @@ function M.on_load()
     bread.on("bread.window.opened", function(event)
         for _, rule in ipairs(rules) do
             if event.data and event.data.class and event.data.class:match(rule.app) then
-                local address = event.data.address or ""
+                -- Events leave out the 0x that selectors need.
+                local address = "0x" .. (event.data.address or ""):gsub("^0x", "")
                 local ok, err = pcall(bread.hyprland.dispatch, "movetoworkspacesilent", rule.workspace .. ",address:" .. address)
                 if not ok then
                     bread.warn("bread.workspaces: pinning " .. address .. " to workspace " .. tostring(rule.workspace) .. " failed: " .. tostring(err))
@@ -4296,4 +4105,237 @@ async fn bluetooth_list_devices() -> anyhow::Result<Vec<BluetoothDevice>> {
         }
     }
     Ok(devices)
+}
+
+#[cfg(test)]
+mod module_store_tests {
+    use super::*;
+    use crate::core::state_engine::StateCommand;
+
+    #[test]
+    fn store_write_during_on_load_is_not_visible_as_loaded_until_status_arrives() {
+        let state = Arc::new(RwLock::new(RuntimeState::default()));
+        module_store_set(
+            &state,
+            "legacy-test",
+            "fs_present".into(),
+            JsonValue::Bool(true),
+        );
+
+        let before = state.try_read().expect("state is unlocked");
+        assert!(
+            before.modules.is_empty(),
+            "in-progress module must not be exposed as loaded"
+        );
+        assert_eq!(
+            before.pending_module_stores["legacy-test"]["fs_present"],
+            JsonValue::Bool(true)
+        );
+        drop(before);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handle = StateHandle::new(state.clone(), tx);
+        handle.set_module_status_ex(
+            "legacy-test".into(),
+            ModuleLoadState::Loaded,
+            None,
+            false,
+            true,
+        );
+        let cmd = rx.try_recv().expect("status command queued");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut subscriptions = crate::core::subscriptions::SubscriptionTable::default();
+            let mut watches = HashMap::new();
+            let count = Arc::new(AtomicU64::new(0));
+            crate::core::state_engine::handle_command(
+                cmd,
+                &state,
+                &mut subscriptions,
+                &mut watches,
+                &count,
+            )
+            .await;
+        });
+
+        let after = state.try_read().expect("state is unlocked");
+        let module = after
+            .modules
+            .iter()
+            .find(|m| m.name == "legacy-test")
+            .unwrap();
+        assert!(matches!(module.status, ModuleLoadState::Loaded));
+        assert!(module.ungated);
+        assert_eq!(module.store["fs_present"], JsonValue::Bool(true));
+        assert!(after.pending_module_stores.is_empty());
+    }
+
+    #[test]
+    fn clear_modules_stages_store_as_pending_for_reloaded_on_load() {
+        use crate::core::types::ModuleStatus;
+
+        let state = Arc::new(RwLock::new(RuntimeState::default()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut subscriptions = crate::core::subscriptions::SubscriptionTable::default();
+            let mut watches = HashMap::new();
+            let count = Arc::new(AtomicU64::new(0));
+
+            {
+                let mut guard = state.write().await;
+                guard.modules.push(ModuleStatus {
+                    name: "survivor".into(),
+                    status: ModuleLoadState::Loaded,
+                    last_error: None,
+                    builtin: false,
+                    store: HashMap::from([(
+                        "presence".to_string(),
+                        JsonValue::String("present".into()),
+                    )]),
+                    ungated: true,
+                });
+                // Stale pending from a module that never re-registered in a
+                // previous cycle: the next clear must drop it, not stage it.
+                guard.pending_module_stores.insert(
+                    "ghost".into(),
+                    HashMap::from([("old".to_string(), JsonValue::String("haunt".into()))]),
+                );
+            }
+
+            let (ack, _done) = std::sync::mpsc::channel();
+            crate::core::state_engine::handle_command(
+                StateCommand::ClearModules { ack },
+                &state,
+                &mut subscriptions,
+                &mut watches,
+                &count,
+            )
+            .await;
+
+            {
+                let guard = state.read().await;
+                assert!(guard.modules.is_empty(), "clear must empty the registry");
+                assert!(
+                    !guard.pending_module_stores.contains_key("ghost"),
+                    "stale pending for a non-existent module must be dropped"
+                );
+            }
+            assert_eq!(
+                module_store_get(&state, "survivor", "presence"),
+                Some(JsonValue::String("present".into())),
+                "reloaded on_load must read the staged pre-reload value"
+            );
+
+            // The module is deleted before the next reload: no status is
+            // ever applied for it, so the following clear drops the staged
+            // store instead of resurrecting it later.
+            let (ack, _done) = std::sync::mpsc::channel();
+            crate::core::state_engine::handle_command(
+                StateCommand::ClearModules { ack },
+                &state,
+                &mut subscriptions,
+                &mut watches,
+                &count,
+            )
+            .await;
+            assert_eq!(module_store_get(&state, "survivor", "presence"), None);
+            assert!(state.read().await.pending_module_stores.is_empty());
+
+            // Full cycle: an entry present at clear time stages its store,
+            // and that staged store merges back into the entry when the
+            // module status is re-applied after reload.
+            {
+                let mut guard = state.write().await;
+                guard.modules.push(ModuleStatus {
+                    name: "survivor".into(),
+                    status: ModuleLoadState::Loaded,
+                    last_error: None,
+                    builtin: false,
+                    store: HashMap::from([(
+                        "presence".to_string(),
+                        JsonValue::String("present".into()),
+                    )]),
+                    ungated: true,
+                });
+            }
+            let (ack, _done) = std::sync::mpsc::channel();
+            crate::core::state_engine::handle_command(
+                StateCommand::ClearModules { ack },
+                &state,
+                &mut subscriptions,
+                &mut watches,
+                &count,
+            )
+            .await;
+            crate::core::state_engine::handle_command(
+                StateCommand::SetModuleStatus {
+                    name: "survivor".into(),
+                    status: ModuleLoadState::Loaded,
+                    last_error: None,
+                    builtin: false,
+                    ungated: true,
+                },
+                &state,
+                &mut subscriptions,
+                &mut watches,
+                &count,
+            )
+            .await;
+            let guard = state.read().await;
+            let module = guard
+                .modules
+                .iter()
+                .find(|m| m.name == "survivor")
+                .expect("status must re-add the module entry");
+            assert_eq!(
+                module.store.get("presence"),
+                Some(&JsonValue::String("present".into()))
+            );
+            assert!(guard.pending_module_stores.is_empty());
+        });
+    }
+
+    #[test]
+    fn flush_module_statuses_reports_closed_channel_and_dropped_ack() {
+        let state = Arc::new(RwLock::new(RuntimeState::default()));
+        let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+        drop(closed_rx);
+        let closed = StateHandle::new(state.clone(), closed_tx);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let closed_err = rt
+            .block_on(closed.flush_module_statuses())
+            .expect_err("closed command channel must fail the barrier");
+        assert!(closed_err
+            .to_string()
+            .contains("state engine command channel closed"));
+
+        let (drop_tx, mut drop_rx) = mpsc::unbounded_channel();
+        let dropped = StateHandle::new(state, drop_tx);
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(dropped.flush_module_statuses());
+            result_tx
+                .send(result.map_err(|err| err.to_string()))
+                .unwrap();
+        });
+        let StateCommand::Barrier { ack } = drop_rx.blocking_recv().unwrap() else {
+            panic!("expected state-engine barrier");
+        };
+        drop(ack);
+        let dropped_err = result_rx
+            .recv()
+            .unwrap()
+            .expect_err("dropped ack must fail");
+        assert!(dropped_err.contains("state engine dropped barrier response"));
+    }
 }

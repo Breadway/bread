@@ -87,6 +87,10 @@ pub enum PermissionKind {
     /// control the running Hyprland session).
     #[serde(rename = "hyprland")]
     Hyprland,
+    /// `bread.compositor.*` and `bread.knead.*`: windows, workspaces and
+    /// monitors, without the right to run commands. `hyprland` includes it.
+    #[serde(rename = "compositor")]
+    Compositor,
     /// `bread.widget.*`: registers/updates/removes a rendered widget in a
     /// sibling `bread*` app (breadbar).
     #[serde(rename = "widget")]
@@ -102,6 +106,25 @@ pub enum PermissionKind {
     #[serde(rename = "bluetooth")]
     Bluetooth,
 }
+
+/// The functions of `bread.compositor`, in breadd and in the module host.
+pub const COMPOSITOR_FUNCTIONS: [&str; 12] = [
+    "name",
+    "active_window",
+    "windows",
+    "workspaces",
+    "monitors",
+    "focus",
+    "move",
+    "close",
+    "float",
+    "fullscreen",
+    "set_monitor",
+    "screens",
+];
+
+/// The same for `bread.knead`.
+pub const KNEAD_FUNCTIONS: [&str; 2] = ["act", "set"];
 
 #[cfg(test)]
 mod tests {

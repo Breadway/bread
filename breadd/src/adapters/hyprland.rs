@@ -9,7 +9,7 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::adapters::Adapter;
+use crate::adapters::{knead, Adapter};
 
 #[derive(Clone, Default)]
 pub struct HyprlandAdapter;
@@ -22,8 +22,18 @@ impl Adapter for HyprlandAdapter {
 
     async fn run(&self, tx: mpsc::Sender<RawEvent>) -> Result<()> {
         debug!("hyprland adapter started");
-        let socket = hyprland_event_socket()?;
-        let stream = UnixStream::connect(&socket).await?;
+        // Hyprland's variables can outlive it, so whether it answers decides.
+        let hyprland = match hyprland_event_socket() {
+            Ok(socket) => UnixStream::connect(&socket).await.map_err(Into::into),
+            Err(e) => Err(e),
+        };
+        let in_knead = env::var_os("KNEAD_SOCKET").is_some();
+        if in_knead || hyprland.is_err() {
+            if let Some(knead) = knead::find().await {
+                return knead::follow(knead, &tx).await;
+            }
+        }
+        let stream = hyprland?;
         // Snapshot current compositor topology *after* the event socket is
         // connected so we don't miss a change that lands during the query,
         // then apply the snapshot first so bread.state is populated before

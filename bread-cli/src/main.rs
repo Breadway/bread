@@ -445,91 +445,6 @@ fn module_list_rows(
     rows
 }
 
-#[cfg(test)]
-mod module_list_tests {
-    use super::*;
-
-    fn manifest(name: &str, source: &str) -> modules_mgmt::ModuleManifest {
-        modules_mgmt::ModuleManifest {
-            name: name.to_string(),
-            version: "1.2.3".to_string(),
-            description: String::new(),
-            author: String::new(),
-            source: source.to_string(),
-            installed_at: String::new(),
-            permissions: None,
-        }
-    }
-
-    #[test]
-    fn lists_daemon_modules_without_local_manifests() {
-        let daemon = json!([
-            {"name": "builtin-module", "status": "loaded", "builtin": true},
-            {"name": "external-module", "status": "degraded", "builtin": false}
-        ]);
-
-        let rows = module_list_rows(Vec::new(), &daemon);
-
-        assert_eq!(
-            rows,
-            vec![
-                ModuleListRow {
-                    name: "builtin-module".to_string(),
-                    version: "-".to_string(),
-                    status: "loaded".to_string(),
-                    source: "builtin".to_string(),
-                },
-                ModuleListRow {
-                    name: "external-module".to_string(),
-                    version: "-".to_string(),
-                    status: "degraded".to_string(),
-                    source: "daemon".to_string(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn combines_installed_metadata_with_daemon_status_and_keeps_unloaded_installs() {
-        let daemon = json!([
-            {"name": "installed", "status": "loaded", "builtin": false},
-            {"name": "builtin", "status": "loaded", "builtin": true}
-        ]);
-
-        let rows = module_list_rows(
-            vec![
-                manifest("installed", "local"),
-                manifest("unloaded", "local"),
-            ],
-            &daemon,
-        );
-
-        assert_eq!(
-            rows,
-            vec![
-                ModuleListRow {
-                    name: "builtin".to_string(),
-                    version: "-".to_string(),
-                    status: "loaded".to_string(),
-                    source: "builtin".to_string(),
-                },
-                ModuleListRow {
-                    name: "installed".to_string(),
-                    version: "1.2.3".to_string(),
-                    status: "loaded".to_string(),
-                    source: "local".to_string(),
-                },
-                ModuleListRow {
-                    name: "unloaded".to_string(),
-                    version: "1.2.3".to_string(),
-                    status: "unknown".to_string(),
-                    source: "local".to_string(),
-                },
-            ]
-        );
-    }
-}
-
 fn install_module(
     source: &str,
     mods_dir: &std::path::Path,
@@ -977,4 +892,89 @@ fn config_directory() -> PathBuf {
         return Path::new(&home).join(".config/bread");
     }
     PathBuf::from(".config/bread")
+}
+
+#[cfg(test)]
+mod module_list_tests {
+    use super::*;
+
+    fn manifest(name: &str, source: &str) -> modules_mgmt::ModuleManifest {
+        modules_mgmt::ModuleManifest {
+            name: name.to_string(),
+            version: "1.2.3".to_string(),
+            description: String::new(),
+            author: String::new(),
+            source: source.to_string(),
+            installed_at: String::new(),
+            permissions: None,
+        }
+    }
+
+    #[test]
+    fn lists_daemon_modules_without_local_manifests() {
+        let daemon = json!([
+            {"name": "builtin-module", "status": "loaded", "builtin": true},
+            {"name": "external-module", "status": "degraded", "builtin": false}
+        ]);
+
+        let rows = module_list_rows(Vec::new(), &daemon);
+
+        assert_eq!(
+            rows,
+            vec![
+                ModuleListRow {
+                    name: "builtin-module".to_string(),
+                    version: "-".to_string(),
+                    status: "loaded".to_string(),
+                    source: "builtin".to_string(),
+                },
+                ModuleListRow {
+                    name: "external-module".to_string(),
+                    version: "-".to_string(),
+                    status: "degraded".to_string(),
+                    source: "daemon".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn combines_installed_metadata_with_daemon_status_and_keeps_unloaded_installs() {
+        let daemon = json!([
+            {"name": "installed", "status": "loaded", "builtin": false},
+            {"name": "builtin", "status": "loaded", "builtin": true}
+        ]);
+
+        let rows = module_list_rows(
+            vec![
+                manifest("installed", "local"),
+                manifest("unloaded", "local"),
+            ],
+            &daemon,
+        );
+
+        assert_eq!(
+            rows,
+            vec![
+                ModuleListRow {
+                    name: "builtin".to_string(),
+                    version: "-".to_string(),
+                    status: "loaded".to_string(),
+                    source: "builtin".to_string(),
+                },
+                ModuleListRow {
+                    name: "installed".to_string(),
+                    version: "1.2.3".to_string(),
+                    status: "loaded".to_string(),
+                    source: "local".to_string(),
+                },
+                ModuleListRow {
+                    name: "unloaded".to_string(),
+                    version: "1.2.3".to_string(),
+                    status: "unknown".to_string(),
+                    source: "local".to_string(),
+                },
+            ]
+        );
+    }
 }

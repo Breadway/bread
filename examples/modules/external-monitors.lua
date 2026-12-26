@@ -98,38 +98,16 @@ local function connected()
     return internal or "eDP-1", externals
 end
 
--- Hyprland configured with hyprland.lua (as on BOS) takes `hl.monitor` through
--- eval. Hyprland configured with hyprland.conf uses the `monitor` keyword. Try
--- eval first (it answers "ok" on success), then the keyword.
 local function apply_monitor(opts)
-    local extra = ""
-    if opts.mirror and opts.mirror ~= "" then
-        extra = string.format(", mirror = %q", opts.mirror)
-    end
-    local expr = string.format(
-        "hl.monitor({ output = %q, mode = %q, position = %q, scale = %q%s })",
-        opts.output,
-        opts.mode or "preferred",
-        opts.position or "0x0",
-        opts.scale or SCALE,
-        extra
-    )
-    local resp = bread.hyprland.eval(expr)
-    if not (type(resp) == "string" and resp:match("^%s*ok")) then
-        local spec = string.format(
-            "%s, %s, %s, %s",
-            opts.output,
-            opts.mode or "preferred",
-            opts.position or "0x0",
-            opts.scale or SCALE
-        )
-        if opts.mirror and opts.mirror ~= "" then
-            spec = spec .. ", mirror, " .. opts.mirror
-        end
-        local ok, err = pcall(bread.hyprland.keyword, "monitor", spec)
-        if not ok then
-            bread.warn("external-monitors: could not configure " .. opts.output .. ": " .. tostring(err))
-        end
+    local ok, err = pcall(bread.compositor.set_monitor, {
+        output   = opts.output,
+        mode     = opts.mode or "preferred",
+        position = opts.position or "0x0",
+        scale    = opts.scale or SCALE,
+        mirror   = opts.mirror,
+    })
+    if not ok then
+        bread.warn("external-monitors: could not configure " .. opts.output .. ": " .. tostring(err))
     end
 end
 
@@ -201,7 +179,7 @@ function M.on_load()
 
     local settle = bread.debounce(1500, evaluate)
 
-    bread.on("bread.hyprland.monitor.connected", function(event)
+    bread.on("bread.monitor.connected", function(event)
         local name = event.data and event.data.name
         if name and not is_internal(name) then
             bread.notify("Display connected: " .. name, { urgency = "low" })
@@ -209,7 +187,7 @@ function M.on_load()
         settle()
     end)
 
-    bread.on("bread.hyprland.monitor.disconnected", function()
+    bread.on("bread.monitor.disconnected", function()
         settle()
     end)
 

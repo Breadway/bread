@@ -6,7 +6,7 @@
 -- This is a plain Lua module doing its own OS-level legwork end to end:
 -- no dedicated Rust adapter behind it. It combines four general-purpose
 -- primitives that all already exist (or were added alongside this module
--- as small, non-kitty-specific additions): bread.hyprland.active_window()
+-- as small, non-kitty-specific additions): bread.compositor.active_window()
 -- for the focused window's class + pid, bread.fs.exists to probe for a
 -- listening socket, bread.exec_capture to run `kitty @ ls` and read its
 -- output, and bread.json.decode to parse it.
@@ -48,8 +48,8 @@ end
 -- happen for a window Hyprland itself says is focused, but `kitty @ ls`
 -- reflects kitty's own state, not Hyprland's, so treat it as fallible).
 local function focused_tab_cwd()
-    local win = bread.hyprland.active_window()
-    if type(win) ~= "table" or win.class ~= TERMINAL_CLASS or not win.pid then
+    local win = bread.compositor.active_window()
+    if type(win) ~= "table" or win.app ~= TERMINAL_CLASS or not win.pid then
         return nil
     end
 
@@ -146,8 +146,8 @@ function M.on_load()
     -- catch a branch switch inside the same still-focused tab (e.g. `git
     -- checkout` run without ever changing window focus), which produces no
     -- focus event at all.
-    bread.on("bread.hyprland.window.focused", update)
-    bread.on("bread.hyprland.window.focus.changed", update)
+    bread.on("bread.window.focused", update)
+    bread.on("bread.window.focus.changed", update)
     bread.every(2000, update)
 end
 

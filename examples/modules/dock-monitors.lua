@@ -2,20 +2,20 @@
 -- in (a "dock") and revert to the laptop panel when it's removed.
 --
 -- Drop-in: copy into ~/.config/bread/modules/ and edit the output names /
--- resolutions for your machine (see `hyprctl monitors`).
+-- resolutions for your machine (see `bread.compositor.monitors()`).
 
 local monitors = require("bread.monitors")
 local M = bread.module({ name = "dock-monitors", version = "1.0.0" })
 
 -- Named layouts ----------------------------------------------------------------
--- keyword selects the legacy or Lua config form and surfaces failures.
+-- set_monitor works in Hyprland and Knead, and raises an error if it is refused.
 monitors.layout("docked", function()
-    bread.hyprland.keyword("monitor", "eDP-1,1920x1200@60,0x0,1")
-    bread.hyprland.keyword("monitor", "HDMI-A-1,preferred,1920x0,1")
+    bread.compositor.set_monitor({ output = "eDP-1", mode = "1920x1200@60", position = "0x0", scale = 1 })
+    bread.compositor.set_monitor({ output = "HDMI-A-1", mode = "preferred", position = "1920x0", scale = 1 })
 end)
 
 monitors.layout("solo", function()
-    bread.hyprland.keyword("monitor", "eDP-1,preferred,0x0,1")
+    bread.compositor.set_monitor({ output = "eDP-1", mode = "preferred", position = "0x0", scale = 1 })
 end)
 
 -- React to the external display ------------------------------------------------

@@ -68,7 +68,7 @@ impl Deadline {
         self
     }
 
-    fn remaining(&self) -> Result<Duration> {
+    pub(super) fn remaining(&self) -> Result<Duration> {
         if self
             .cancel
             .as_ref()
@@ -83,12 +83,12 @@ impl Deadline {
         Ok(left)
     }
 
-    fn slice(&self) -> Result<Duration> {
+    pub(super) fn slice(&self) -> Result<Duration> {
         Ok(self.remaining()?.min(SLICE).max(MIN_SLICE))
     }
 }
 
-fn is_retryable(kind: std::io::ErrorKind) -> bool {
+pub(super) fn is_retryable(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
         std::io::ErrorKind::WouldBlock
@@ -114,7 +114,7 @@ fn sockaddr_for(socket: &Path) -> Result<libc::sockaddr_un> {
 /// `connect(2)` with the deadline applied. std's `UnixStream::connect` has no
 /// timeout and blocks while the listener's backlog is full, so the socket is
 /// created by hand: `SO_SNDTIMEO` bounds a blocking unix connect.
-fn connect_until(socket: &Path, deadline: &Deadline) -> Result<UnixStream> {
+pub(super) fn connect_until(socket: &Path, deadline: &Deadline) -> Result<UnixStream> {
     let addr = sockaddr_for(socket)?;
 
     // SAFETY: plain socket(2) call.
@@ -163,7 +163,18 @@ fn connect_until(socket: &Path, deadline: &Deadline) -> Result<UnixStream> {
     }
 }
 
+/// The socket of the compositor that is running. Hyprland's variables can
+/// outlive it, so in doubt Knead is asked whether it is there.
 pub(crate) fn request_socket() -> Result<PathBuf> {
+    let hyprland = hyprland_socket();
+    let there = hyprland.as_ref().is_ok_and(|socket| socket.exists());
+    if there && std::env::var_os("KNEAD_SOCKET").is_none() {
+        return hyprland;
+    }
+    super::knead_compat::running().map_or(hyprland, Ok)
+}
+
+fn hyprland_socket() -> Result<PathBuf> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
 
     if let Ok(instance) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
@@ -241,6 +252,9 @@ pub(crate) fn request_until(socket: &Path, request: &str, deadline: &Deadline) -
         );
     }
     deadline.remaining()?;
+    if super::knead_compat::is_knead(socket) {
+        return super::knead_compat::request(socket, request, deadline);
+    }
 
     let mut stream = connect_until(socket, deadline)?;
 
@@ -456,7 +470,7 @@ fn join_cmd(cmd: &str, args: &str) -> String {
 }
 
 /// Quote `s` as a single-quoted Lua string literal.
-fn lua_str(s: &str) -> String {
+pub(super) fn lua_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
@@ -748,6 +762,290 @@ fn lua_value(value: &str) -> String {
             v.to_string()
         }
         v => lua_str(v),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fake {
+    //! A stand-in Hyprland request socket for tests: records every request
+    //! and lets each test script what happens on a connection.
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    pub(crate) type Handler = Arc<dyn Fn(usize, &str, &mut UnixStream) + Send + Sync>;
+
+    pub(crate) struct FakeSocket {
+        pub(crate) path: PathBuf,
+        pub(crate) requests: Arc<Mutex<Vec<String>>>,
+        pub(crate) connections: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FakeSocket {
+        pub(crate) fn start(handler: Handler) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(".socket.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (log, count, flag) = (requests.clone(), connections.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !flag.load(Ordering::Relaxed) {
+                    let Ok((mut conn, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let index = count.fetch_add(1, Ordering::SeqCst);
+                    let (log, handler) = (log.clone(), handler.clone());
+                    std::thread::spawn(move || {
+                        let _ = conn.set_nonblocking(false);
+                        let mut buf = vec![0u8; 128 * 1024];
+                        let Ok(n) = conn.read(&mut buf) else { return };
+                        let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                        log.lock().unwrap().push(request.clone());
+                        handler(index, &request, &mut conn);
+                    });
+                }
+            });
+            Self {
+                path,
+                requests,
+                connections,
+                stop,
+                _dir: dir,
+            }
+        }
+
+        pub(crate) fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakeSocket {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// A listening socket that never accepts and whose backlog is full, so a
+    /// further blocking `connect(2)` does not complete.
+    pub(crate) struct FullBacklog {
+        pub(crate) path: PathBuf,
+        _fds: Vec<std::os::fd::OwnedFd>,
+        _dir: tempfile::TempDir,
+    }
+
+    impl FullBacklog {
+        pub(crate) fn new() -> Self {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(".socket.sock");
+            let addr = sockaddr_for(&path).unwrap();
+            let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+            let mut fds = Vec::new();
+            // SAFETY: plain socket/bind/listen/connect calls on sockets owned
+            // here; every fd is wrapped in an OwnedFd so it is closed on drop.
+            unsafe {
+                let listener = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+                assert!(listener >= 0);
+                fds.push(OwnedFd::from_raw_fd(listener));
+                let sa = (&addr as *const libc::sockaddr_un).cast();
+                assert_eq!(libc::bind(listener, sa, size), 0);
+                assert_eq!(libc::listen(listener, 0), 0);
+                for _ in 0..16 {
+                    let c = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
+                    assert!(c >= 0);
+                    fds.push(OwnedFd::from_raw_fd(c));
+                    let _ = libc::connect(c, sa, size);
+                }
+            }
+            Self {
+                path,
+                _fds: fds,
+                _dir: dir,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::fake::*;
+    use super::*;
+
+    fn never_replies() -> Handler {
+        Arc::new(|_, _, conn| {
+            std::thread::sleep(Duration::from_secs(5));
+            let _ = conn.write_all(b"too late");
+        })
+    }
+
+    #[test]
+    fn read_stall_stops_at_the_deadline() {
+        let sock = FakeSocket::start(never_replies());
+        let started = Instant::now();
+        let err = request_until(
+            &sock.path,
+            "dispatch workspace 9",
+            &Deadline::after(Duration::from_millis(400)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn expired_deadline_sends_nothing() {
+        let sock = FakeSocket::start(Arc::new(|_, _, _| {}));
+        let deadline = Deadline::after(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(20));
+        let err = request_until(&sock.path, "dispatch workspace 9", &deadline)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sock.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn one_deadline_spans_dispatch_and_its_fallback() {
+        // The legacy form is rejected after 300ms and the fallback then
+        // stalls. With a 600ms operation budget the fallback may only use the
+        // ~300ms that are left: a per-request budget would run to ~900ms.
+        let sock = FakeSocket::start(Arc::new(|index, _, conn| {
+            if index == 0 {
+                std::thread::sleep(Duration::from_millis(300));
+                let _ = conn.write_all(b"Invalid dispatcher");
+            } else {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }));
+        let started = Instant::now();
+        let err = dispatch(
+            sender_until(
+                sock.path.clone(),
+                Deadline::after(Duration::from_millis(600)),
+            ),
+            "workspace",
+            "9",
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = started.elapsed();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(elapsed < Duration::from_millis(850), "{elapsed:?}");
+        assert_eq!(sock.requests().len(), 2);
+    }
+
+    #[test]
+    fn budget_spent_by_the_first_request_means_no_second_request() {
+        let sock = FakeSocket::start(Arc::new(|_, _, conn| {
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = conn.write_all(b"Invalid dispatcher");
+        }));
+        let err = dispatch(
+            sender_until(
+                sock.path.clone(),
+                Deadline::after(Duration::from_millis(300)),
+            ),
+            "workspace",
+            "9",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        std::thread::sleep(Duration::from_millis(800));
+        assert_eq!(sock.requests(), vec!["dispatch workspace 9"]);
+    }
+
+    #[test]
+    fn cancelling_stops_a_stalled_request_promptly() {
+        let sock = FakeSocket::start(never_replies());
+        let flag = Arc::new(AtomicBool::new(false));
+        let deadline = Deadline::after(Duration::from_secs(30)).cancelled_by(flag.clone());
+        let canceller = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::Relaxed);
+            })
+        };
+        let started = Instant::now();
+        let err = request_until(&sock.path, "j/monitors", &deadline)
+            .unwrap_err()
+            .to_string();
+        canceller.join().unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn oversized_reply_is_refused_and_not_followed_up() {
+        let sock = FakeSocket::start(Arc::new(|_, _, conn| {
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..(MAX_REPLY_BYTES / chunk.len() + 2) {
+                if conn.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+        }));
+        let err = dispatch(
+            sender_until(sock.path.clone(), Deadline::after(Duration::from_secs(10))),
+            "workspace",
+            "9",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("byte limit"), "{err}");
+        assert_eq!(
+            sock.requests().len(),
+            1,
+            "no fallback after an oversized reply"
+        );
+    }
+
+    #[test]
+    fn oversized_request_is_refused_before_connecting() {
+        let sock = FakeSocket::start(Arc::new(|_, _, _| {}));
+        let big = "x".repeat(MAX_REQUEST_BYTES + 1);
+        let err = request_until(&sock.path, &big, &Deadline::after(Duration::from_secs(5)))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("byte limit"), "{err}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sock.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn listener_that_never_accepts_cannot_hold_the_caller() {
+        let sock = FullBacklog::new();
+        let started = Instant::now();
+        let err = request_until(
+            &sock.path,
+            "j/monitors",
+            &Deadline::after(Duration::from_millis(400)),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 }
 
@@ -1186,289 +1484,5 @@ mod tests {
         let err = res.unwrap_err().to_string();
         assert!(err.contains("JSON"), "{err}");
         assert_eq!(seen, vec!["j/monitors all"]);
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod fake {
-    //! A stand-in Hyprland request socket for tests: records every request
-    //! and lets each test script what happens on a connection.
-    use super::*;
-    use std::os::unix::net::UnixListener;
-    use std::sync::Mutex;
-
-    pub(crate) type Handler = Arc<dyn Fn(usize, &str, &mut UnixStream) + Send + Sync>;
-
-    pub(crate) struct FakeSocket {
-        pub(crate) path: PathBuf,
-        pub(crate) requests: Arc<Mutex<Vec<String>>>,
-        pub(crate) connections: Arc<std::sync::atomic::AtomicUsize>,
-        stop: Arc<AtomicBool>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl FakeSocket {
-        pub(crate) fn start(handler: Handler) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join(".socket.sock");
-            let listener = UnixListener::bind(&path).unwrap();
-            listener.set_nonblocking(true).unwrap();
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let (log, count, flag) = (requests.clone(), connections.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !flag.load(Ordering::Relaxed) {
-                    let Ok((mut conn, _)) = listener.accept() else {
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
-                    };
-                    let index = count.fetch_add(1, Ordering::SeqCst);
-                    let (log, handler) = (log.clone(), handler.clone());
-                    std::thread::spawn(move || {
-                        let _ = conn.set_nonblocking(false);
-                        let mut buf = vec![0u8; 128 * 1024];
-                        let Ok(n) = conn.read(&mut buf) else { return };
-                        let request = String::from_utf8_lossy(&buf[..n]).to_string();
-                        log.lock().unwrap().push(request.clone());
-                        handler(index, &request, &mut conn);
-                    });
-                }
-            });
-            Self {
-                path,
-                requests,
-                connections,
-                stop,
-                _dir: dir,
-            }
-        }
-
-        pub(crate) fn requests(&self) -> Vec<String> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl Drop for FakeSocket {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// A listening socket that never accepts and whose backlog is full, so a
-    /// further blocking `connect(2)` does not complete.
-    pub(crate) struct FullBacklog {
-        pub(crate) path: PathBuf,
-        _fds: Vec<std::os::fd::OwnedFd>,
-        _dir: tempfile::TempDir,
-    }
-
-    impl FullBacklog {
-        pub(crate) fn new() -> Self {
-            use std::os::fd::{FromRawFd, OwnedFd};
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join(".socket.sock");
-            let addr = sockaddr_for(&path).unwrap();
-            let size = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-            let mut fds = Vec::new();
-            // SAFETY: plain socket/bind/listen/connect calls on sockets owned
-            // here; every fd is wrapped in an OwnedFd so it is closed on drop.
-            unsafe {
-                let listener = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
-                assert!(listener >= 0);
-                fds.push(OwnedFd::from_raw_fd(listener));
-                let sa = (&addr as *const libc::sockaddr_un).cast();
-                assert_eq!(libc::bind(listener, sa, size), 0);
-                assert_eq!(libc::listen(listener, 0), 0);
-                for _ in 0..16 {
-                    let c = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0);
-                    assert!(c >= 0);
-                    fds.push(OwnedFd::from_raw_fd(c));
-                    let _ = libc::connect(c, sa, size);
-                }
-            }
-            Self {
-                path,
-                _fds: fds,
-                _dir: dir,
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod deadline_tests {
-    use super::fake::*;
-    use super::*;
-
-    fn never_replies() -> Handler {
-        Arc::new(|_, _, conn| {
-            std::thread::sleep(Duration::from_secs(5));
-            let _ = conn.write_all(b"too late");
-        })
-    }
-
-    #[test]
-    fn read_stall_stops_at_the_deadline() {
-        let sock = FakeSocket::start(never_replies());
-        let started = Instant::now();
-        let err = request_until(
-            &sock.path,
-            "dispatch workspace 9",
-            &Deadline::after(Duration::from_millis(400)),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("timed out"), "{err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn expired_deadline_sends_nothing() {
-        let sock = FakeSocket::start(Arc::new(|_, _, _| {}));
-        let deadline = Deadline::after(Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(20));
-        let err = request_until(&sock.path, "dispatch workspace 9", &deadline)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("timed out"), "{err}");
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(sock.connections.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn one_deadline_spans_dispatch_and_its_fallback() {
-        // The legacy form is rejected after 300ms and the fallback then
-        // stalls. With a 600ms operation budget the fallback may only use the
-        // ~300ms that are left: a per-request budget would run to ~900ms.
-        let sock = FakeSocket::start(Arc::new(|index, _, conn| {
-            if index == 0 {
-                std::thread::sleep(Duration::from_millis(300));
-                let _ = conn.write_all(b"Invalid dispatcher");
-            } else {
-                std::thread::sleep(Duration::from_secs(5));
-            }
-        }));
-        let started = Instant::now();
-        let err = dispatch(
-            sender_until(
-                sock.path.clone(),
-                Deadline::after(Duration::from_millis(600)),
-            ),
-            "workspace",
-            "9",
-        )
-        .unwrap_err()
-        .to_string();
-        let elapsed = started.elapsed();
-        assert!(err.contains("timed out"), "{err}");
-        assert!(elapsed < Duration::from_millis(850), "{elapsed:?}");
-        assert_eq!(sock.requests().len(), 2);
-    }
-
-    #[test]
-    fn budget_spent_by_the_first_request_means_no_second_request() {
-        let sock = FakeSocket::start(Arc::new(|_, _, conn| {
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = conn.write_all(b"Invalid dispatcher");
-        }));
-        let err = dispatch(
-            sender_until(
-                sock.path.clone(),
-                Deadline::after(Duration::from_millis(300)),
-            ),
-            "workspace",
-            "9",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("timed out"), "{err}");
-        std::thread::sleep(Duration::from_millis(800));
-        assert_eq!(sock.requests(), vec!["dispatch workspace 9"]);
-    }
-
-    #[test]
-    fn cancelling_stops_a_stalled_request_promptly() {
-        let sock = FakeSocket::start(never_replies());
-        let flag = Arc::new(AtomicBool::new(false));
-        let deadline = Deadline::after(Duration::from_secs(30)).cancelled_by(flag.clone());
-        let canceller = {
-            let flag = flag.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                flag.store(true, Ordering::Relaxed);
-            })
-        };
-        let started = Instant::now();
-        let err = request_until(&sock.path, "j/monitors", &deadline)
-            .unwrap_err()
-            .to_string();
-        canceller.join().unwrap();
-        assert!(err.contains("cancelled"), "{err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn oversized_reply_is_refused_and_not_followed_up() {
-        let sock = FakeSocket::start(Arc::new(|_, _, conn| {
-            let chunk = vec![b'x'; 64 * 1024];
-            for _ in 0..(MAX_REPLY_BYTES / chunk.len() + 2) {
-                if conn.write_all(&chunk).is_err() {
-                    return;
-                }
-            }
-        }));
-        let err = dispatch(
-            sender_until(sock.path.clone(), Deadline::after(Duration::from_secs(10))),
-            "workspace",
-            "9",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("byte limit"), "{err}");
-        assert_eq!(
-            sock.requests().len(),
-            1,
-            "no fallback after an oversized reply"
-        );
-    }
-
-    #[test]
-    fn oversized_request_is_refused_before_connecting() {
-        let sock = FakeSocket::start(Arc::new(|_, _, _| {}));
-        let big = "x".repeat(MAX_REQUEST_BYTES + 1);
-        let err = request_until(&sock.path, &big, &Deadline::after(Duration::from_secs(5)))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("byte limit"), "{err}");
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(sock.connections.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn listener_that_never_accepts_cannot_hold_the_caller() {
-        let sock = FullBacklog::new();
-        let started = Instant::now();
-        let err = request_until(
-            &sock.path,
-            "j/monitors",
-            &Deadline::after(Duration::from_millis(400)),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("timed out"), "{err}");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "{:?}",
-            started.elapsed()
-        );
     }
 }

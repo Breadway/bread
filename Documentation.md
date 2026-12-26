@@ -258,7 +258,8 @@ above: `bread.debounce`, `bread.spawn`/`wait`/`wait_any`/`wait_all`,
 | `exec` | `bread.exec`, `bread.exec_capture` | Spawns an arbitrary shell command. `bin` is an advisory hint (e.g. `"hyprpaper"`). |
 | `notify` | `bread.notify` | Desktop notifications. |
 | `machine` | `bread.machine.name`/`.tags`/`.has_tag` | Reads hostname/tags, including an optional on-disk `sync.toml`. |
-| `hyprland` | `bread.hyprland.*` | Compositor IPC: `dispatch`/`keyword`/`eval` control the session, `monitors`/`workspaces`/`clients`/`active_window`/`on_raw` observe it. Not split further; grant it for either. |
+| `compositor` | `bread.compositor.*`, `bread.knead.*` | *Since: v1.9.* Windows, workspaces and monitors in either compositor. It cannot run commands. |
+| `hyprland` | `bread.hyprland.*`, and all that `compositor` grants | Compositor IPC: `dispatch`/`keyword`/`eval` control the session, `monitors`/`workspaces`/`clients`/`active_window`/`on_raw` observe it. Not split further; grant it for either. |
 | `widget` | `bread.widget.register`/`.update`/`.remove`/`.list` | Registers UI in a sibling `bread*` app (breadbar). |
 | `fs.read` | `bread.fs.read`/`.exists`/`.readlink`/`.expand` | Read-only filesystem access. `path` is an advisory scoping hint. |
 | `fs.write` | `bread.fs.write` | Filesystem writes. Split from `fs.read`: a module that only reads shouldn't need to declare write access. |
@@ -1032,9 +1033,63 @@ Parse a JSON string into a Lua table. Returns `nil` on malformed input.
 Pairs naturally with `bread.exec_capture` for consuming JSON output from a
 CLI (e.g. `kitty @ ls`).
 
+### Compositor
+
+*Since: v1.9.* `bread.compositor` does what Hyprland and Knead both can, in the
+same form. Use it for new modules. `bread.knead` is for what only Knead has, and
+`bread.hyprland` for raw access to Hyprland.
+
+```lua
+bread.compositor.name()            -- "hyprland" or "knead"
+bread.compositor.active_window()   -- nil if no window is in front
+bread.compositor.windows()
+bread.compositor.workspaces()
+bread.compositor.monitors()
+
+bread.compositor.focus({ workspace = 2 })        -- or "+1" and "-1"
+bread.compositor.focus({ window = id })
+bread.compositor.focus({ direction = "left" })
+bread.compositor.move({ workspace = 3 })         -- the window in front
+bread.compositor.move({ workspace = 3, window = id, follow = true })
+bread.compositor.move({ direction = "right" })
+bread.compositor.close({ window = id })
+bread.compositor.float()                         -- on or off
+bread.compositor.fullscreen()
+bread.compositor.set_monitor({ output = "DVI-I-1", mode = "1920x1080@60",
+    position = "0x0", scale = 1, transform = 1 })
+bread.compositor.screens(false)                  -- turn every screen off
+```
+
+| | Fields |
+|---|---|
+| Window | `id`, `app`, `title`, `pid`, `workspace`, `monitor`, `x`, `y`, `width`, `height`, `floating`, `fullscreen`, `focused` |
+| Workspace | `id`, `name`, `monitor`, `windows`, `visible`, `active` |
+| Monitor | `name`, `width`, `height`, `refresh_rate`, `x`, `y`, `scale`, `transform`, `workspace`, `focused`, `enabled`, `modes` (such as `1920x1080@60.00Hz`) |
+
+- Actions raise an error if they are refused, or if the window or monitor does
+  not exist. Use `pcall` if that should not end your handler.
+- `window` takes the `id` of a window, or the `address` from an event. Without
+  one, the window in front is used. Another window is changed without going to
+  it, unless `move` is given `follow = true`.
+- `set_monitor` also takes `mirror`, `vrr` and `disabled`. It lasts until the
+  compositor reads its config again.
+- In Knead every monitor has workspaces of its own, numbered from 1. A number
+  means the one on the monitor in use.
+
+#### Knead
+
+`bread.knead.act` takes the actions of `binds.json`, such as
+`{ action = "overview" }`, and `bread.knead.set` the settings of
+`settings.json`, until the config is next loaded. Both have the names they have
+in Knead's own `init.lua`. They raise an error in Hyprland, and `act` does not
+run commands: use `bread.exec`.
+
 ### Hyprland
 
-The `bread.hyprland` namespace provides compositor bindings.
+The `bread.hyprland` namespace gives raw access to Hyprland. In Knead, queries and
+the parts of `dispatch` and `eval` that it has a match for work too, and the rest,
+such as keybinds and `hl.config`, raises an error. New modules should use
+`bread.compositor` where they can.
 
 Hyprland is configured either with `hyprland.conf` or with `hyprland.lua`
 (BOS uses `hyprland.lua`). The IPC socket accepts different request shapes in
@@ -1488,31 +1543,36 @@ Both USB/udev devices and Bluetooth devices emit `bread.device.connected` / `bre
 
 #### Hyprland
 
-*Since: v1.5, the `bread.hyprland.*` namespaced forms below. Bread's event vocabulary is meant to be portable across a future second compositor backend; a flat `bread.workspace.*`/`bread.monitor.*`/`bread.window.*` name gave no way to tell a genuinely cross-backend event (like `bread.power.*`) apart from one that is Hyprland-specific. The 10 rows marked `Deprecated: v1.5` are unaffected functionally, they keep firing, but new automation should subscribe to their `bread.hyprland.*` sibling instead.*
+The plain names, such as `bread.window.opened`, are for every compositor, and are
+the ones to use. Each also fires as `bread.hyprland.<rest>` *(Since: v1.5)*, which
+older modules use, and in Knead as well. The plain names were marked as deprecated
+from v1.5 to v1.8, when Hyprland was the only compositor.
 
-Every Hyprland-sourced event below is dual-emitted: the daemon fires both the legacy flat name and its `bread.hyprland.<rest>` equivalent with identical `data`/`timestamp`/`source`, unless `[compat] legacy_hyprland_event_names = false` is set (see below), in which case only the namespaced name fires. A module that subscribes only to `bread.hyprland.*` always gets full workspace/monitor/window coverage regardless of that setting.
+`address` in these events can be given to `bread.compositor` as `window`.
+
+Every event below is emitted twice: the daemon fires both the plain name and its `bread.hyprland.<rest>` equivalent with identical `data`/`timestamp`/`source`, unless `[compat] legacy_hyprland_event_names = false` is set (see below), in which case only the namespaced name fires. A module that subscribes only to `bread.hyprland.*` always gets full workspace/monitor/window coverage regardless of that setting.
 
 | Event | Data |
 |-------|------|
-| `bread.workspace.changed` *(Deprecated: v1.5, use `bread.hyprland.workspace.changed`)* | raw payload |
+| `bread.workspace.changed` | raw payload |
 | `bread.hyprland.workspace.changed` *(Since: v1.5)* | raw payload |
-| `bread.workspace.created` *(Deprecated: v1.5, use `bread.hyprland.workspace.created`)* | `{ workspace }` |
+| `bread.workspace.created` | `{ workspace }` |
 | `bread.hyprland.workspace.created` *(Since: v1.5)* | `{ workspace }` |
-| `bread.workspace.destroyed` *(Deprecated: v1.5, use `bread.hyprland.workspace.destroyed`)* | `{ workspace }` |
+| `bread.workspace.destroyed` | `{ workspace }` |
 | `bread.hyprland.workspace.destroyed` *(Since: v1.5)* | `{ workspace }` |
-| `bread.monitor.connected` *(Deprecated: v1.5, use `bread.hyprland.monitor.connected`)* | raw payload |
+| `bread.monitor.connected` | raw payload |
 | `bread.hyprland.monitor.connected` *(Since: v1.5)* | raw payload |
-| `bread.monitor.disconnected` *(Deprecated: v1.5, use `bread.hyprland.monitor.disconnected`)* | raw payload |
+| `bread.monitor.disconnected` | raw payload |
 | `bread.hyprland.monitor.disconnected` *(Since: v1.5)* | raw payload |
-| `bread.window.focus.changed` *(Deprecated: v1.5, use `bread.hyprland.window.focus.changed`)* | raw payload |
+| `bread.window.focus.changed` | raw payload |
 | `bread.hyprland.window.focus.changed` *(Since: v1.5)* | raw payload |
-| `bread.window.focused` *(Deprecated: v1.5, use `bread.hyprland.window.focused`)* | `{ address }` |
+| `bread.window.focused` | `{ address }` |
 | `bread.hyprland.window.focused` *(Since: v1.5)* | `{ address }` |
-| `bread.window.opened` *(Deprecated: v1.5, use `bread.hyprland.window.opened`)* | `{ address, workspace, class, title }` |
+| `bread.window.opened` | `{ address, workspace, class, title }` |
 | `bread.hyprland.window.opened` *(Since: v1.5)* | `{ address, workspace, class, title }` |
-| `bread.window.closed` *(Deprecated: v1.5, use `bread.hyprland.window.closed`)* | `{ address }` |
+| `bread.window.closed` | `{ address }` |
 | `bread.hyprland.window.closed` *(Since: v1.5)* | `{ address }` |
-| `bread.window.moved` *(Deprecated: v1.5, use `bread.hyprland.window.moved`)* | `{ address, workspace }` |
+| `bread.window.moved` | `{ address, workspace }` |
 | `bread.hyprland.window.moved` *(Since: v1.5)* | `{ address, workspace }` |
 | `bread.hyprland.event` | `{ kind, raw, data }` (unhandled kinds, already namespaced, not part of this migration) |
 | `bread.hyprland.snapshot` *(Since: v1.7.1)* | `{ monitors, workspaces, active_workspace, active_window }`: emitted once after the Hyprland event socket connects (and again after a reconnect). `bread.state` applies this event to replace compositor topology so monitors/workspaces/focus are populated before the next live event. Not dual-emitted under a legacy name. |
@@ -1521,10 +1581,10 @@ Every Hyprland-sourced event below is dual-emitted: the daemon fires both the le
 
 ```toml
 [compat]
-legacy_hyprland_event_names = true   # default during the deprecation window
+legacy_hyprland_event_names = true   # default
 ```
 
-Set to `false` to suppress the 10 legacy flat names above and emit only their `bread.hyprland.*` equivalents. This defaults to `true` for now; per the [API Stability & Versioning](#api-stability--versioning) deprecation-window policy, the default will flip to `false` in a later release once the window closes. Removing the legacy names entirely is a further, separate follow-up: see the note in `DEPRECATIONS.md`.
+Set to `false` to suppress the 10 plain names above and emit only their `bread.hyprland.*` equivalents. This is not recommended: modules for both compositors use the plain names. The setting keeps its old name.
 
 #### Power
 
@@ -1853,6 +1913,7 @@ direct use by other clients.
 | `module_host.hyprland_keyword` | `key`, `value` | Requires `hyprland`. Same as `bread.hyprland.keyword`, including the bind/unbind/monitor read-back. Replies `{ ok }`. |
 | `module_host.hyprland_eval` | `expr` | Requires `hyprland`. Replies `{ reply }`, the raw Hyprland reply (`ok` or the error text). |
 | `module_host.hyprland_query` | `kind` (`active_window`\|`monitors`\|`workspaces`\|`clients`) | Requires `hyprland`. Replies `{ value }`. |
+| `module_host.compositor` *(Since: v1.9)* | `method` (such as `focus` or `knead.act`), `args` | Requires `compositor` or `hyprland`. Replies `{ value }`. The limits below apply to it too. |
 | `module_host.status` | `state` (`"loaded"`\|`"load_error"`), `error` | The module-host reports its own load outcome after running `init.lua`; updates `modules.list` status and unblocks `breadd`'s spawn-side wait. |
 
 Every gated method above checks the module's granted `PermissionKind`s

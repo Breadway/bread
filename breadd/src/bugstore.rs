@@ -65,318 +65,6 @@ fn ingest_journal_line(store: &Store, line: &[u8]) {
     let _ = store.append_log(app, level, message, t);
 }
 
-#[cfg(test)]
-mod journal_tests {
-    use super::*;
-
-    #[test]
-    fn health_exposes_accounting_failure_without_false_byte_count() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let store =
-            Store::open(dir.path(), &BugConfig::default(), ScrubContext::default()).unwrap();
-        store.append_log("pad", "info", "seed", 1).unwrap();
-        let app = dir.path().join("apps/pad");
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let status = ipc_status(Some(&store));
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(status["available"], false);
-        assert!(status["error"]
-            .as_str()
-            .unwrap()
-            .contains("accounting failed"));
-        assert!(status.get("total_bytes").is_none());
-    }
-
-    #[tokio::test]
-    async fn journal_child_streams_records_and_stops_on_shutdown() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let executable = dir.path().join("fixture-journalctl");
-        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' '{\"_SYSTEMD_USER_UNIT\":\"breadclipd.service\",\"MESSAGE\":\"remote 203.0.113.42\"}'\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let store = Arc::new(
-            Store::open(
-                dir.path().join("store"),
-                &BugConfig::default(),
-                ScrubContext::default(),
-            )
-            .unwrap(),
-        );
-        let (tx, rx) = watch::channel(false);
-        let task = journal_recorder(store.clone(), rx, executable);
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                let snapshot = bread_bug::store::Reader::open(store.root())
-                    .snapshot("clip", 10, 0)
-                    .unwrap();
-                if !snapshot.logs.is_empty() {
-                    assert_eq!(snapshot.logs[0].msg, "remote <IP:1>");
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        tx.send(true).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), task)
-            .await
-            .unwrap()
-            .unwrap();
-    }
-
-    #[test]
-    fn journal_records_are_routed_scrubbed_and_exclusions_honored() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfg = BugConfig {
-            excluded_apps: vec!["cast".into()],
-            ..BugConfig::default()
-        };
-        let store = Store::open(dir.path(), &cfg, ScrubContext::default()).unwrap();
-        ingest_journal_line(&store, br#"{"_SYSTEMD_USER_UNIT":"breadclipd.service","MESSAGE":"remote 203.0.113.42","PRIORITY":"3","__REALTIME_TIMESTAMP":"123000"}"#);
-        ingest_journal_line(
-            &store,
-            br#"{"_SYSTEMD_USER_UNIT":"breadcastd.service","MESSAGE":"excluded"}"#,
-        );
-        ingest_journal_line(
-            &store,
-            br#"{"_SYSTEMD_USER_UNIT":"unrelated.service","MESSAGE":"not ours"}"#,
-        );
-        ingest_journal_line(&store, b"invalid json");
-        let reader = bread_bug::store::Reader::open(dir.path());
-        let snapshot = reader.snapshot("clip", 10, 0).unwrap();
-        assert_eq!(snapshot.logs.len(), 1);
-        assert_eq!(snapshot.logs[0].msg, "remote <IP:1>");
-        assert_eq!(snapshot.logs[0].t, 123);
-        assert_eq!(snapshot.logs[0].level, "ERROR");
-        assert_eq!(reader.apps(), vec!["clip"]);
-        let disk = std::fs::read_to_string(dir.path().join("apps/clip/log.jsonl")).unwrap();
-        assert!(!disk.contains("203.0.113.42"));
-    }
-}
-
-#[cfg(test)]
-mod watchdog_store_tests {
-    use super::*;
-    use crate::watchdog::Watchdog;
-
-    fn test_store(root: &std::path::Path, excluded: &[&str], max_line_bytes: usize) -> Store {
-        let cfg = BugConfig {
-            excluded_apps: excluded.iter().map(|s| s.to_string()).collect(),
-            store: bread_bug::config::StoreLimits {
-                max_line_bytes,
-                max_bytes_per_file: max_line_bytes as u64,
-                max_total_bytes: max_line_bytes as u64,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        Store::open(root, &cfg, ScrubContext::default()).unwrap()
-    }
-
-    #[test]
-    fn excluded_apps_never_publish_watchdog_markers() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path(), &["clip"], 4096);
-        let watchdog = Watchdog::with_excluded(Duration::from_millis(10), &["clip".into()]);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let result = ipc_heartbeat(
-            Some(&store),
-            &watchdog,
-            &tx,
-            &json!({"app":"clip", "pid":std::process::id()}),
-        )
-        .unwrap();
-        assert_eq!(result["ok"], true);
-        assert!(!watchdog.is_tracked("clip"));
-        assert!(store.is_excluded("clip"));
-        assert!(rx.try_recv().is_err());
-
-        let marker = Marker::new(MarkerKind::Freeze, now_unix_ms());
-        record_and_publish(Some(&store), &tx, "clip", marker);
-        assert!(rx.try_recv().is_err());
-        assert!(bread_bug::store::Reader::open(store.root())
-            .last_marker("clip")
-            .is_none());
-    }
-
-    #[test]
-    fn an_unstorable_freeze_is_published_with_stored_false_and_warned() {
-        let dir = tempfile::tempdir().unwrap();
-        // `write_line` returns Ok(false) rather than error when an encoded
-        // record exceeds the configured cap. This verifies the same no-false-
-        // success contract as disk-full and permission errors.
-        let store = test_store(dir.path(), &[], 96);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut marker = Marker::new(MarkerKind::Freeze, now_unix_ms());
-        marker.message = Some("x".repeat(1024));
-        record_and_publish(Some(&store), &tx, "clip", marker);
-        let evt = rx.try_recv().expect("the freeze is still announced");
-        assert_eq!(evt.event, "bread.bug.freeze");
-        assert_eq!(evt.data["stored"], false);
-        assert!(bread_bug::store::Reader::open(store.root())
-            .last_marker("clip")
-            .is_none());
-    }
-
-    #[test]
-    fn a_stored_freeze_says_stored_true() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path(), &[], 4096);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        record_and_publish(
-            Some(&store),
-            &tx,
-            "clip",
-            Marker::new(MarkerKind::Freeze, now_unix_ms()),
-        );
-        assert_eq!(rx.try_recv().unwrap().data["stored"], true);
-        assert_eq!(
-            bread_bug::store::Reader::open(store.root())
-                .last_marker("clip")
-                .unwrap()
-                .kind,
-            MarkerKind::Freeze
-        );
-    }
-
-    #[test]
-    fn store_errors_publish_freeze_with_stored_false() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path(), &[], 4096);
-        store
-            .append_log("clip", "info", "seed", now_unix_ms())
-            .unwrap();
-        let app_dir = store.root().join("apps/clip");
-        std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        record_and_publish(
-            Some(&store),
-            &tx,
-            "clip",
-            Marker::new(MarkerKind::Freeze, now_unix_ms()),
-        );
-        std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let evt = rx.try_recv().unwrap();
-        assert_eq!(evt.event, "bread.bug.freeze");
-        assert_eq!(evt.data["stored"], false);
-    }
-
-    #[test]
-    fn missing_store_still_publishes_freeze_with_stored_false() {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        record_and_publish(
-            None,
-            &tx,
-            "clip",
-            Marker::new(MarkerKind::Freeze, now_unix_ms()),
-        );
-        let evt = rx.try_recv().unwrap();
-        assert_eq!(evt.event, "bread.bug.freeze");
-        assert_eq!(evt.data["stored"], false);
-    }
-
-    #[test]
-    fn recovered_marker_is_also_suppressed_for_an_excluded_app() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = test_store(dir.path(), &["clip"], 4096);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        record_and_publish(
-            Some(&store),
-            &tx,
-            "clip",
-            Marker::new(MarkerKind::Recovered, now_unix_ms()),
-        );
-        assert!(rx.try_recv().is_err());
-        assert!(bread_bug::store::Reader::open(store.root())
-            .last_marker("clip")
-            .is_none());
-    }
-
-    #[test]
-    fn stop_and_replacement_retire_only_the_old_frozen_instance() {
-        let old_pid = std::process::id();
-        // Simulate the frozen bit without waiting for real time.
-        let old = instance_of(old_pid);
-        let now = Instant::now();
-        let direct = Watchdog::new(Duration::from_millis(1));
-        direct.heartbeat("clip", old.clone(), None, now);
-        direct.grace(now);
-        assert_eq!(
-            direct
-                .check(
-                    now + Duration::from_secs(12),
-                    Duration::ZERO,
-                    Duration::ZERO,
-                    |_| crate::watchdog::Probe::Alive
-                )
-                .len(),
-            1
-        );
-        // A late clean stop with a different instance cannot affect the tracked one.
-        let replacement = crate::watchdog::Instance {
-            pid: old_pid,
-            identity: Some(bread_bug::store::ProcessIdentity {
-                start_ticks: old.identity.as_ref().unwrap().start_ticks + 1,
-                exe: old.identity.as_ref().unwrap().exe.clone(),
-                boot_id: old.identity.as_ref().unwrap().boot_id.clone(),
-            }),
-        };
-        assert_eq!(
-            direct.stopping("clip", &replacement),
-            StopOutcome::OtherInstance
-        );
-        assert!(direct.is_tracked("clip"));
-    }
-
-    #[tokio::test]
-    async fn power_and_monitor_events_get_grace_without_a_store() {
-        assert!(is_grace_event("bread.power.ac.connected"));
-        assert!(is_grace_event("bread.monitor.connected"));
-        assert!(is_grace_event("bread.hyprland.monitor.disconnected"));
-        assert!(!is_grace_event("bread.system.startup"));
-
-        // There is no Store parameter at all: grace listener operates solely
-        // on the bus and Watchdog, so an unavailable store cannot remove it.
-        let wd = Arc::new(Watchdog::new(Duration::from_secs(1)));
-        let (bus, rx) = broadcast::channel(8);
-        spawn_grace_listener(wd.clone(), rx);
-        let before = Instant::now();
-        let beat = crate::watchdog::Instance {
-            pid: std::process::id(),
-            identity: None,
-        };
-        wd.heartbeat("clip", beat.clone(), None, before);
-        let _ = bus.send(BreadEvent::new(
-            "bread.power.ac.connected",
-            bread_shared::AdapterSource::System,
-            json!({}),
-        ));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        // If the grace listener ran, a 10-second-silent check is forgiven.
-        assert!(wd
-            .check(
-                before + Duration::from_secs(10),
-                Duration::ZERO,
-                Duration::ZERO,
-                |_| crate::watchdog::Probe::Alive
-            )
-            .is_empty());
-        drop(bus);
-    }
-
-    #[test]
-    fn grace_listener_is_independent_of_store_open_success() {
-        // Unavailable store is `None`; the same grace task is still spawned
-        // by main. This test pins the explicit design contract.
-        let unavailable_store: Option<Arc<Store>> = None;
-        assert!(unavailable_store.is_none());
-        assert!(is_grace_event("bread.power.changed"));
-    }
-}
-
 /// Follow relevant user units. Only scrubbed records reach the disk store;
 /// journal input and oversized lines are bounded in memory, never spooled.
 pub fn spawn_journal_recorder(store: Arc<Store>, shutdown: watch::Receiver<bool>) {
@@ -944,4 +632,316 @@ pub fn spawn_watchdog(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    #[test]
+    fn health_exposes_accounting_failure_without_false_byte_count() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Store::open(dir.path(), &BugConfig::default(), ScrubContext::default()).unwrap();
+        store.append_log("pad", "info", "seed", 1).unwrap();
+        let app = dir.path().join("apps/pad");
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let status = ipc_status(Some(&store));
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(status["available"], false);
+        assert!(status["error"]
+            .as_str()
+            .unwrap()
+            .contains("accounting failed"));
+        assert!(status.get("total_bytes").is_none());
+    }
+
+    #[tokio::test]
+    async fn journal_child_streams_records_and_stops_on_shutdown() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("fixture-journalctl");
+        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' '{\"_SYSTEMD_USER_UNIT\":\"breadclipd.service\",\"MESSAGE\":\"remote 203.0.113.42\"}'\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Arc::new(
+            Store::open(
+                dir.path().join("store"),
+                &BugConfig::default(),
+                ScrubContext::default(),
+            )
+            .unwrap(),
+        );
+        let (tx, rx) = watch::channel(false);
+        let task = journal_recorder(store.clone(), rx, executable);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let snapshot = bread_bug::store::Reader::open(store.root())
+                    .snapshot("clip", 10, 0)
+                    .unwrap();
+                if !snapshot.logs.is_empty() {
+                    assert_eq!(snapshot.logs[0].msg, "remote <IP:1>");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tx.send(true).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn journal_records_are_routed_scrubbed_and_exclusions_honored() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BugConfig {
+            excluded_apps: vec!["cast".into()],
+            ..BugConfig::default()
+        };
+        let store = Store::open(dir.path(), &cfg, ScrubContext::default()).unwrap();
+        ingest_journal_line(&store, br#"{"_SYSTEMD_USER_UNIT":"breadclipd.service","MESSAGE":"remote 203.0.113.42","PRIORITY":"3","__REALTIME_TIMESTAMP":"123000"}"#);
+        ingest_journal_line(
+            &store,
+            br#"{"_SYSTEMD_USER_UNIT":"breadcastd.service","MESSAGE":"excluded"}"#,
+        );
+        ingest_journal_line(
+            &store,
+            br#"{"_SYSTEMD_USER_UNIT":"unrelated.service","MESSAGE":"not ours"}"#,
+        );
+        ingest_journal_line(&store, b"invalid json");
+        let reader = bread_bug::store::Reader::open(dir.path());
+        let snapshot = reader.snapshot("clip", 10, 0).unwrap();
+        assert_eq!(snapshot.logs.len(), 1);
+        assert_eq!(snapshot.logs[0].msg, "remote <IP:1>");
+        assert_eq!(snapshot.logs[0].t, 123);
+        assert_eq!(snapshot.logs[0].level, "ERROR");
+        assert_eq!(reader.apps(), vec!["clip"]);
+        let disk = std::fs::read_to_string(dir.path().join("apps/clip/log.jsonl")).unwrap();
+        assert!(!disk.contains("203.0.113.42"));
+    }
+}
+
+#[cfg(test)]
+mod watchdog_store_tests {
+    use super::*;
+    use crate::watchdog::Watchdog;
+
+    fn test_store(root: &std::path::Path, excluded: &[&str], max_line_bytes: usize) -> Store {
+        let cfg = BugConfig {
+            excluded_apps: excluded.iter().map(|s| s.to_string()).collect(),
+            store: bread_bug::config::StoreLimits {
+                max_line_bytes,
+                max_bytes_per_file: max_line_bytes as u64,
+                max_total_bytes: max_line_bytes as u64,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Store::open(root, &cfg, ScrubContext::default()).unwrap()
+    }
+
+    #[test]
+    fn excluded_apps_never_publish_watchdog_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path(), &["clip"], 4096);
+        let watchdog = Watchdog::with_excluded(Duration::from_millis(10), &["clip".into()]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let result = ipc_heartbeat(
+            Some(&store),
+            &watchdog,
+            &tx,
+            &json!({"app":"clip", "pid":std::process::id()}),
+        )
+        .unwrap();
+        assert_eq!(result["ok"], true);
+        assert!(!watchdog.is_tracked("clip"));
+        assert!(store.is_excluded("clip"));
+        assert!(rx.try_recv().is_err());
+
+        let marker = Marker::new(MarkerKind::Freeze, now_unix_ms());
+        record_and_publish(Some(&store), &tx, "clip", marker);
+        assert!(rx.try_recv().is_err());
+        assert!(bread_bug::store::Reader::open(store.root())
+            .last_marker("clip")
+            .is_none());
+    }
+
+    #[test]
+    fn an_unstorable_freeze_is_published_with_stored_false_and_warned() {
+        let dir = tempfile::tempdir().unwrap();
+        // `write_line` returns Ok(false) rather than error when an encoded
+        // record exceeds the configured cap. This verifies the same no-false-
+        // success contract as disk-full and permission errors.
+        let store = test_store(dir.path(), &[], 96);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut marker = Marker::new(MarkerKind::Freeze, now_unix_ms());
+        marker.message = Some("x".repeat(1024));
+        record_and_publish(Some(&store), &tx, "clip", marker);
+        let evt = rx.try_recv().expect("the freeze is still announced");
+        assert_eq!(evt.event, "bread.bug.freeze");
+        assert_eq!(evt.data["stored"], false);
+        assert!(bread_bug::store::Reader::open(store.root())
+            .last_marker("clip")
+            .is_none());
+    }
+
+    #[test]
+    fn a_stored_freeze_says_stored_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path(), &[], 4096);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        record_and_publish(
+            Some(&store),
+            &tx,
+            "clip",
+            Marker::new(MarkerKind::Freeze, now_unix_ms()),
+        );
+        assert_eq!(rx.try_recv().unwrap().data["stored"], true);
+        assert_eq!(
+            bread_bug::store::Reader::open(store.root())
+                .last_marker("clip")
+                .unwrap()
+                .kind,
+            MarkerKind::Freeze
+        );
+    }
+
+    #[test]
+    fn store_errors_publish_freeze_with_stored_false() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path(), &[], 4096);
+        store
+            .append_log("clip", "info", "seed", now_unix_ms())
+            .unwrap();
+        let app_dir = store.root().join("apps/clip");
+        std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        record_and_publish(
+            Some(&store),
+            &tx,
+            "clip",
+            Marker::new(MarkerKind::Freeze, now_unix_ms()),
+        );
+        std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let evt = rx.try_recv().unwrap();
+        assert_eq!(evt.event, "bread.bug.freeze");
+        assert_eq!(evt.data["stored"], false);
+    }
+
+    #[test]
+    fn missing_store_still_publishes_freeze_with_stored_false() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        record_and_publish(
+            None,
+            &tx,
+            "clip",
+            Marker::new(MarkerKind::Freeze, now_unix_ms()),
+        );
+        let evt = rx.try_recv().unwrap();
+        assert_eq!(evt.event, "bread.bug.freeze");
+        assert_eq!(evt.data["stored"], false);
+    }
+
+    #[test]
+    fn recovered_marker_is_also_suppressed_for_an_excluded_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path(), &["clip"], 4096);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        record_and_publish(
+            Some(&store),
+            &tx,
+            "clip",
+            Marker::new(MarkerKind::Recovered, now_unix_ms()),
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(bread_bug::store::Reader::open(store.root())
+            .last_marker("clip")
+            .is_none());
+    }
+
+    #[test]
+    fn stop_and_replacement_retire_only_the_old_frozen_instance() {
+        let old_pid = std::process::id();
+        // Simulate the frozen bit without waiting for real time.
+        let old = instance_of(old_pid);
+        let now = Instant::now();
+        let direct = Watchdog::new(Duration::from_millis(1));
+        direct.heartbeat("clip", old.clone(), None, now);
+        direct.grace(now);
+        assert_eq!(
+            direct
+                .check(
+                    now + Duration::from_secs(12),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    |_| crate::watchdog::Probe::Alive
+                )
+                .len(),
+            1
+        );
+        // A late clean stop with a different instance cannot affect the tracked one.
+        let replacement = crate::watchdog::Instance {
+            pid: old_pid,
+            identity: Some(bread_bug::store::ProcessIdentity {
+                start_ticks: old.identity.as_ref().unwrap().start_ticks + 1,
+                exe: old.identity.as_ref().unwrap().exe.clone(),
+                boot_id: old.identity.as_ref().unwrap().boot_id.clone(),
+            }),
+        };
+        assert_eq!(
+            direct.stopping("clip", &replacement),
+            StopOutcome::OtherInstance
+        );
+        assert!(direct.is_tracked("clip"));
+    }
+
+    #[tokio::test]
+    async fn power_and_monitor_events_get_grace_without_a_store() {
+        assert!(is_grace_event("bread.power.ac.connected"));
+        assert!(is_grace_event("bread.monitor.connected"));
+        assert!(is_grace_event("bread.hyprland.monitor.disconnected"));
+        assert!(!is_grace_event("bread.system.startup"));
+
+        // There is no Store parameter at all: grace listener operates solely
+        // on the bus and Watchdog, so an unavailable store cannot remove it.
+        let wd = Arc::new(Watchdog::new(Duration::from_secs(1)));
+        let (bus, rx) = broadcast::channel(8);
+        spawn_grace_listener(wd.clone(), rx);
+        let before = Instant::now();
+        let beat = crate::watchdog::Instance {
+            pid: std::process::id(),
+            identity: None,
+        };
+        wd.heartbeat("clip", beat.clone(), None, before);
+        let _ = bus.send(BreadEvent::new(
+            "bread.power.ac.connected",
+            bread_shared::AdapterSource::System,
+            json!({}),
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // If the grace listener ran, a 10-second-silent check is forgiven.
+        assert!(wd
+            .check(
+                before + Duration::from_secs(10),
+                Duration::ZERO,
+                Duration::ZERO,
+                |_| crate::watchdog::Probe::Alive
+            )
+            .is_empty());
+        drop(bus);
+    }
+
+    #[test]
+    fn grace_listener_is_independent_of_store_open_success() {
+        // Unavailable store is `None`; the same grace task is still spawned
+        // by main. This test pins the explicit design contract.
+        let unavailable_store: Option<Arc<Store>> = None;
+        assert!(unavailable_store.is_none());
+        assert!(is_grace_event("bread.power.changed"));
+    }
 }

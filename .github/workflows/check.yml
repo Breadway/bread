@@ -24,7 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -rf src && mkdir src
-          git clone --branch "${GITHUB_REF_NAME}" --depth 1 \
+          git clone --branch "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" --depth 1 \
             "https://github.com/${GITHUB_REPOSITORY}.git" src
 
 

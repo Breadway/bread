@@ -72,6 +72,7 @@ async fn second_instance_refuses_without_stealing_socket_and_restart_recovers() 
     let stderr_path = harness._temp.path().join("second-instance.stderr");
     let stderr_file = fs::File::create(&stderr_path)?;
     let mut second = Command::new(env!("CARGO_BIN_EXE_breadd"))
+        .env_remove("KNEAD_SOCKET")
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("HOME", &home)
@@ -116,6 +117,7 @@ async fn second_instance_refuses_without_stealing_socket_and_restart_recovers() 
         "stale socket file should remain after the kill"
     );
     harness.child = Command::new(env!("CARGO_BIN_EXE_breadd"))
+        .env_remove("KNEAD_SOCKET")
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_CONFIG_HOME", &config_home)
         .env("HOME", &home)
@@ -1929,6 +1931,7 @@ async fn bug_store_survives_daemon_restart_without_marker_collisions() -> Result
     harness.child.wait()?;
     let _ = fs::remove_file(harness.socket_path());
     harness.child = Command::new(env!("CARGO_BIN_EXE_breadd"))
+        .env_remove("KNEAD_SOCKET")
         .env("XDG_RUNTIME_DIR", harness._temp.path().join("runtime"))
         .env("XDG_CONFIG_HOME", harness._temp.path().join("config"))
         .env("HOME", harness._temp.path().join("home"))
@@ -2736,6 +2739,7 @@ enabled = false
 
         let socket_path = runtime_dir.join("bread").join("breadd.sock");
         let child = Command::new(env!("CARGO_BIN_EXE_breadd"))
+            .env_remove("KNEAD_SOCKET")
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("HOME", &home)
@@ -2816,6 +2820,7 @@ enabled = false
 
         let socket_path = runtime_dir.join("bread").join("breadd.sock");
         let child = Command::new(env!("CARGO_BIN_EXE_breadd"))
+            .env_remove("KNEAD_SOCKET")
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("HOME", &home)
