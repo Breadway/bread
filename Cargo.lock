@@ -343,10 +343,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bread-lua"
+version = "0.10.1"
+dependencies = [
+ "bread-shared",
+ "mlua",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "bread-module-host"
 version = "0.10.1"
 dependencies = [
  "anyhow",
+ "bread-lua",
  "bread-shared",
  "mlua",
  "serde",
@@ -396,6 +409,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bread-bug",
+ "bread-lua",
  "bread-scrub",
  "bread-shared",
  "futures-util",

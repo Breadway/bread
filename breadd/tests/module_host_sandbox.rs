@@ -257,6 +257,14 @@ enabled = false
         }
     }
 
+    /// Whether a module has a process of its own.
+    fn has_module_host(&self, module_name: &str) -> bool {
+        let wanted = format!("BREAD_MODULE_NAME={module_name}");
+        let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+        let mut environs = processes.filter_map(|p| fs::read(p.path().join("environ")).ok());
+        environs.any(|e| e.split(|b| *b == 0).any(|var| var == wanted.as_bytes()))
+    }
+
     fn shutdown(self) {
         // Drop does the actual killing (see below): this method exists so
         // call sites can be explicit about "done with this harness" without
@@ -596,5 +604,55 @@ return M
     );
 
     harness.shutdown();
+    Ok(())
+}
+
+/// The script that breadd, its module host and Knead all have to pass, run in
+/// a module of the daemon's own and in one with a process of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_shared_api_is_the_same_in_the_daemon_and_in_the_module_host() -> Result<()> {
+    let manifest = "name = \"same-NAME\"\nversion = \"1.0.0\"\n\n\
+         [[permissions]]\ntype = \"state.read\"\n\n\
+         [[permissions]]\ntype = \"fs.read\"\npath = \"/no/such\"\n";
+    let source = |name: &str| {
+        format!(
+            "local M = bread.module({{ name = \"same-{name}\", version = \"1.0.0\" }})\n\
+             bread.on(\"bread.custom.{name}\", function()\n{}\nend)\nreturn M\n",
+            bread_lua::SAME
+        )
+    };
+    for (name, manifest) in [
+        ("inside", String::new()),
+        ("outside", manifest.replace("NAME", "outside")),
+    ] {
+        let module = format!("same-{name}");
+        let harness = TestHarness::spawn_with_modules(&[(&module, &manifest, &source(name))])?;
+        harness.wait_until_ready().await?;
+        harness.wait_for_module_loaded(&module).await?;
+        assert_eq!(
+            harness.has_module_host(&module),
+            name == "outside",
+            "{module} runs in the wrong place"
+        );
+
+        let stream = UnixStream::connect(harness.socket_path()).await?;
+        let (read_half, mut write_half) = stream.into_split();
+        let ask = json!({
+            "id": "sub", "method": "events.subscribe",
+            "params": { "filter": "bread.same.done" }
+        });
+        write_half.write_all(format!("{ask}\n").as_bytes()).await?;
+        let mut lines = BufReader::new(read_half).lines();
+        common::next_line_bounded(&mut lines, "subscribe ack", Duration::from_secs(5)).await?;
+
+        let go = json!({ "event": format!("bread.custom.{name}"), "data": {} });
+        harness.send_request("emit", go).await?;
+        let line = common::next_line_bounded(&mut lines, &module, Duration::from_secs(20))
+            .await?
+            .ok_or_else(|| anyhow!("{module} said nothing"))?;
+        let event: Value = serde_json::from_str(&line)?;
+        assert_eq!(event["data"]["count"], 0, "{module}: {}", event["data"]);
+        harness.shutdown();
+    }
     Ok(())
 }

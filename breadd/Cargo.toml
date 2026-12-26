@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 bread-shared = { path = "../bread-shared" }
+bread-lua = { path = "../bread-lua" }
 bread-bug = { path = "../bread-bug" }
 bread-scrub = { path = "../bread-scrub" }
 serde.workspace = true

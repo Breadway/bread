@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as StdInstant};
 
 use anyhow::{anyhow, Result};
+use bread_lua::to_lua as json_to_lua;
 use bread_shared::widget::{WidgetNode, WidgetPlacement, WidgetSpec};
 use bread_shared::{AdapterSource, BreadEvent, ModulePermission, PermissionKind};
 use mlua::{Error as LuaError, Function, Lua, LuaSerdeExt, RegistryKey, Table, Value};
@@ -355,6 +356,9 @@ pub struct DispatchTraceEntry {
 }
 
 const TRACE_CAPACITY: usize = 1024;
+/// The longest file `bread.fs.read` takes in, so that a mistake cannot fill
+/// the memory of the daemon.
+const MOST_READ: u64 = 64 * 1024 * 1024;
 
 /// Opt-in handler timing. Disabled by default so the dispatch hot path pays
 /// one relaxed atomic load; `trace.set` flips it, and a bounded in-memory
@@ -724,12 +728,7 @@ impl LuaEngine {
         let emit_fn =
             self.lua
                 .create_function(move |lua, (event_name, payload): (String, Value)| {
-                    let data = match payload {
-                        Value::Nil => serde_json::json!({}),
-                        other => lua
-                            .from_value::<serde_json::Value>(other)
-                            .unwrap_or_else(|_| serde_json::json!({})),
-                    };
+                    let data = bread_lua::event_data(lua, payload);
                     // Daemon-internal emit, same trusted path as adapter/IPC
                     // construction, tagged System. If this runs synchronously
                     // inside a subscriber callback (see `handle_event`), thread
@@ -983,7 +982,8 @@ impl LuaEngine {
         let current_module = self.current_module.clone();
         let after_fn =
             self.lua
-                .create_function(move |lua, (delay_ms, callback): (u64, Function)| {
+                .create_function(move |lua, (delay_ms, callback): (f64, Function)| {
+                    let delay = bread_lua::delay(delay_ms, false)?;
                     let id = TimerId(next_timer_id.fetch_add(1, Ordering::Relaxed));
                     let key = lua.create_registry_value(callback)?;
                     let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -1006,7 +1006,7 @@ impl LuaEngine {
                     let lua_tx = lua_tx.clone();
                     task::spawn(async move {
                         tokio::select! {
-                            _ = sleep(Duration::from_millis(delay_ms)) => {
+                            _ = sleep(delay) => {
                                 if !*cancel_rx.borrow() {
                                     let _ = lua_tx.send(LuaMessage::TimerFired { id });
                                 }
@@ -1024,7 +1024,8 @@ impl LuaEngine {
         let current_module = self.current_module.clone();
         let every_fn =
             self.lua
-                .create_function(move |lua, (interval_ms, callback): (u64, Function)| {
+                .create_function(move |lua, (interval_ms, callback): (f64, Function)| {
+                    let interval = bread_lua::delay(interval_ms, true)?;
                     let id = TimerId(next_timer_id.fetch_add(1, Ordering::Relaxed));
                     let key = lua.create_registry_value(callback)?;
                     let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -1046,8 +1047,8 @@ impl LuaEngine {
                         );
                     let lua_tx = lua_tx.clone();
                     task::spawn(async move {
-                        let start = Instant::now() + Duration::from_millis(interval_ms);
-                        let mut ticker = interval_at(start, Duration::from_millis(interval_ms));
+                        let start = Instant::now() + interval;
+                        let mut ticker = interval_at(start, interval);
                         loop {
                             tokio::select! {
                                 _ = ticker.tick() => {
@@ -1399,37 +1400,15 @@ impl LuaEngine {
 
         // bread.machine: hostname/tags; reads an optional, externally-managed
         // ~/.config/bread/sync.toml if present (bread does not create it)
-        let machine_tbl = self.lua.create_table()?;
+        bread.set("machine", bread_lua::machine(&self.lua)?)?;
 
-        let name_fn = self
-            .lua
-            .create_function(|_lua, ()| Ok(lua_machine_name()))?;
-        machine_tbl.set("name", name_fn)?;
-
-        let tags_fn = self.lua.create_function(|lua, ()| {
-            let tags = lua_machine_tags();
-            let tbl = lua.create_table()?;
-            for (i, tag) in tags.iter().enumerate() {
-                tbl.set(i + 1, tag.clone())?;
-            }
-            Ok(tbl)
-        })?;
-        machine_tbl.set("tags", tags_fn)?;
-
-        let has_tag_fn = self
-            .lua
-            .create_function(|_lua, tag: String| Ok(lua_machine_tags().contains(&tag)))?;
-        machine_tbl.set("has_tag", has_tag_fn)?;
-
-        bread.set("machine", machine_tbl)?;
-
-        // bread.fs: file system helpers
-        let fs_tbl = self.lua.create_table()?;
+        // bread.fs: file system helpers. Only writing is not shared.
+        let fs_tbl = bread_lua::reading(&self.lua, MOST_READ)?;
 
         let write_fn = self
             .lua
             .create_function(|_lua, (path, content): (String, String)| {
-                let expanded = lua_expand_path(&path);
+                let expanded = bread_lua::expand(&path);
                 if let Some(parent) = expanded.parent() {
                     std::fs::create_dir_all(parent)
                         .map_err(|e| LuaError::external(e.to_string()))?;
@@ -1438,54 +1417,7 @@ impl LuaEngine {
             })?;
         fs_tbl.set("write", write_fn)?;
 
-        let read_fn = self.lua.create_function(|_lua, path: String| {
-            let expanded = lua_expand_path(&path);
-            match std::fs::read_to_string(&expanded) {
-                Ok(s) => Ok(Some(s)),
-                Err(_) => Ok(None),
-            }
-        })?;
-        fs_tbl.set("read", read_fn)?;
-
-        let exists_fn = self
-            .lua
-            .create_function(|_lua, path: String| Ok(lua_expand_path(&path).exists()))?;
-        fs_tbl.set("exists", exists_fn)?;
-
-        // Distinct from `read`: `/proc/<pid>/cwd` and friends are symlinks
-        // whose *target path* is the payload, not a file to open and read:
-        // `std::fs::read_to_string` on one of those fails with "Is a
-        // directory" (or reads the wrong thing for a symlink-to-file).
-        let readlink_fn = self.lua.create_function(|_lua, path: String| {
-            let expanded = lua_expand_path(&path);
-            match std::fs::read_link(&expanded) {
-                Ok(target) => Ok(Some(target.to_string_lossy().to_string())),
-                Err(_) => Ok(None),
-            }
-        })?;
-        fs_tbl.set("readlink", readlink_fn)?;
-
-        let expand_fn = self.lua.create_function(|_lua, path: String| {
-            Ok(lua_expand_path(&path).to_string_lossy().to_string())
-        })?;
-        fs_tbl.set("expand", expand_fn)?;
-
         bread.set("fs", fs_tbl)?;
-
-        // bread.json: for parsing output from things like `kitty @ ls` or
-        // any other JSON-emitting CLI invoked via bread.exec_capture. Uses
-        // the same null-handling as every other JSON entry point into Lua
-        // (json_to_lua, not a bare to_value) so `nil` behaves as Lua nil,
-        // not a sentinel.
-        let json_tbl = self.lua.create_table()?;
-        let decode_fn = self.lua.create_function(|lua, s: String| {
-            match serde_json::from_str::<JsonValue>(&s) {
-                Ok(v) => json_to_lua(lua, &v).map(Some).or(Ok(None)),
-                Err(_) => Ok(None),
-            }
-        })?;
-        json_tbl.set("decode", decode_fn)?;
-        bread.set("json", json_tbl)?;
 
         // bread.bluetooth: BlueZ control
         let bluetooth_tbl = self.lua.create_table()?;
@@ -1557,10 +1489,8 @@ impl LuaEngine {
 
         globals.set("bread", bread)?;
         self.install_require_loader()?;
-        self.install_wait_helper()?;
+        self.install_shared()?;
         self.install_workflow_helpers()?;
-        self.install_log_helpers()?;
-        self.install_debounce()?;
         Ok(())
     }
 
@@ -1686,7 +1616,7 @@ impl LuaEngine {
                         // than being word-split by the `sh -c` that
                         // `bread.exec()` runs it through.
                         RuleAction::Run(path) => {
-                            let expanded = lua_expand_path(path);
+                            let expanded = bread_lua::expand(path);
                             let quoted = shell_quote(&expanded.to_string_lossy());
                             tbl.set("run", quoted)?;
                         }
@@ -2472,98 +2402,6 @@ impl LuaEngine {
         })?)
     }
 
-    fn install_log_helpers(&self) -> Result<()> {
-        // bread.log(msg)   → tracing::info
-        // bread.warn(msg)  → tracing::warn
-        // bread.error(msg) → tracing::error
-        //
-        // Each accepts any Lua value and coerces it to a string via tostring()
-        // so callers can do bread.log(some_table) without a crash.
-        self.lua
-            .load(
-                r#"
-            local _bread = bread
-
-            local function stringify(v)
-                if type(v) == "string" then
-                    return v
-                end
-                return tostring(v)
-            end
-
-            function _bread.log(msg)
-                _bread.__log_info(stringify(msg))
-            end
-
-            function _bread.warn(msg)
-                _bread.__log_warn(stringify(msg))
-            end
-
-            function _bread.error(msg)
-                _bread.__log_error(stringify(msg))
-            end
-        "#,
-            )
-            .exec()?;
-
-        // Register the raw Rust-backed log functions that the Lua wrappers call.
-        let globals = self.lua.globals();
-        let bread: mlua::Table = globals.get("bread")?;
-
-        let info_fn = self.lua.create_function(|_, msg: String| {
-            tracing::info!(target: "bread.lua", "{}", msg);
-            Ok(())
-        })?;
-        bread.set("__log_info", info_fn)?;
-
-        let warn_fn = self.lua.create_function(|_, msg: String| {
-            tracing::warn!(target: "bread.lua", "{}", msg);
-            Ok(())
-        })?;
-        bread.set("__log_warn", warn_fn)?;
-
-        let error_fn = self.lua.create_function(|_, msg: String| {
-            tracing::error!(target: "bread.lua", "{}", msg);
-            Ok(())
-        })?;
-        bread.set("__log_error", error_fn)?;
-
-        Ok(())
-    }
-
-    fn install_debounce(&self) -> Result<()> {
-        // bread.debounce(delay_ms, fn) → wrapped_fn
-        //
-        // Returns a new function. When that function is called, it resets a
-        // timer. The original function is only called once the timer expires
-        // without being reset. Useful for rapid hardware events (e.g. monitor
-        // topology changes that fire multiple events in quick succession).
-        //
-        // Because the Lua runtime is single-threaded, we implement this in
-        // pure Lua using bread.cancel / bread.after.
-        self.lua
-            .load(
-                r#"
-            function bread.debounce(delay_ms, fn)
-                local timer_id = nil
-                return function(...)
-                    local args = { ... }
-                    if timer_id then
-                        bread.cancel(timer_id)
-                        timer_id = nil
-                    end
-                    timer_id = bread.after(delay_ms, function()
-                        timer_id = nil
-                        fn(table.unpack(args))
-                    end)
-                end
-            end
-        "#,
-            )
-            .exec()?;
-        Ok(())
-    }
-
     fn scan_module_decl(&self, path: &Path) -> Result<ModuleDecl> {
         const MODULE_DECL_ABORT: &str = "__bread_module_decl__";
         let lua = Lua::new();
@@ -2670,46 +2508,15 @@ impl LuaEngine {
         Ok(())
     }
 
-    fn install_wait_helper(&self) -> Result<()> {
-        self.lua
-            .load(
-                r#"
-                bread.spawn = function(fn)
-                    local co = coroutine.create(fn)
-                    local ok, err = coroutine.resume(co)
-                    if not ok then
-                        error(err)
-                    end
-                end
-
-                bread.wait = function(pattern, opts)
-                    if type(pattern) ~= "string" then
-                        error("bread.wait requires a pattern string")
-                    end
-                    opts = opts or {}
-                    local co = coroutine.running()
-                    if not co then
-                        error("bread.wait must be called inside a coroutine")
-                    end
-                    local id
-                    local timer
-                    id = bread.once(pattern, function(event)
-                        if timer then
-                            bread.cancel(timer)
-                        end
-                        coroutine.resume(co, event)
-                    end)
-                    if opts.timeout then
-                        timer = bread.after(opts.timeout, function()
-                            bread.off(id)
-                            coroutine.resume(co, nil)
-                        end)
-                    end
-                    return coroutine.yield()
-                end
-                "#,
-            )
-            .exec()?;
+    /// What is the same in every host of bread's Lua: see `bread_lua`.
+    fn install_shared(&self) -> Result<()> {
+        let bread: Table = self.lua.globals().get("bread")?;
+        bread_lua::install_helpers(&self.lua, &bread)?;
+        bread_lua::install_logging(&self.lua, &bread, |level, text| match level {
+            "log" => tracing::info!(target: "bread.lua", "{text}"),
+            "warn" => tracing::warn!(target: "bread.lua", "{text}"),
+            _ => tracing::error!(target: "bread.lua", "{text}"),
+        })?;
         Ok(())
     }
 
@@ -2717,7 +2524,7 @@ impl LuaEngine {
     /// wait helpers `bread.wait_any`/`bread.wait_all`. Composition (spawning,
     /// yielding, timeouts) is plain Lua built on the existing `bread.spawn`/
     /// `bread.on`/`bread.once`/`bread.after`/`bread.cancel`/`bread.off`
-    /// primitives from [`install_wait_helper`](Self::install_wait_helper),
+    /// primitives from [`install_shared`](Self::install_shared),
     /// mirroring how that method itself works. Only the *introspectable
     /// status* piece needs a Rust host bridge (the `__workflow_*` functions
     /// below), since `workflows.list` is served over IPC from the async side
@@ -2789,103 +2596,6 @@ impl LuaEngine {
         self.lua
             .load(
                 r#"
-                bread.wait_any = function(patterns, opts)
-                    if type(patterns) ~= "table" then
-                        error("bread.wait_any requires a table of patterns")
-                    end
-                    opts = opts or {}
-                    local co = coroutine.running()
-                    if not co then
-                        error("bread.wait_any must be called inside a coroutine")
-                    end
-                    local ids = {}
-                    local timer
-                    local resumed = false
-                    local function cleanup()
-                        for _, id in ipairs(ids) do
-                            bread.off(id)
-                        end
-                        if timer then
-                            bread.cancel(timer)
-                        end
-                    end
-                    for _, pattern in ipairs(patterns) do
-                        local id = bread.once(pattern, function(event)
-                            if resumed then return end
-                            resumed = true
-                            cleanup()
-                            coroutine.resume(co, event, pattern)
-                        end)
-                        table.insert(ids, id)
-                    end
-                    if opts.timeout then
-                        timer = bread.after(opts.timeout, function()
-                            if resumed then return end
-                            resumed = true
-                            cleanup()
-                            coroutine.resume(co, nil, nil)
-                        end)
-                    end
-                    return coroutine.yield()
-                end
-
-                bread.wait_all = function(patterns, opts)
-                    if type(patterns) ~= "table" then
-                        error("bread.wait_all requires a table of patterns")
-                    end
-                    opts = opts or {}
-                    local co = coroutine.running()
-                    if not co then
-                        error("bread.wait_all must be called inside a coroutine")
-                    end
-                    local remaining = {}
-                    local count = 0
-                    for _, p in ipairs(patterns) do
-                        if remaining[p] == nil then
-                            remaining[p] = true
-                            count = count + 1
-                        end
-                    end
-                    local results = {}
-                    local got = 0
-                    local timer
-                    local resumed = false
-                    local ids = {}
-                    local function finish(timed_out)
-                        if resumed then return end
-                        resumed = true
-                        for _, id in ipairs(ids) do
-                            bread.off(id)
-                        end
-                        if timer then
-                            bread.cancel(timer)
-                        end
-                        if timed_out then
-                            results.timed_out = true
-                        end
-                        coroutine.resume(co, results)
-                    end
-                    for _, pattern in ipairs(patterns) do
-                        local id = bread.once(pattern, function(event)
-                            if remaining[pattern] then
-                                remaining[pattern] = nil
-                                results[pattern] = event
-                                got = got + 1
-                                if got >= count then
-                                    finish(false)
-                                end
-                            end
-                        end)
-                        table.insert(ids, id)
-                    end
-                    if opts.timeout then
-                        timer = bread.after(opts.timeout, function()
-                            finish(true)
-                        end)
-                    end
-                    return coroutine.yield()
-                end
-
                 bread.workflow = {}
                 local __workflow_bodies = {}
                 local __co_to_workflow = setmetatable({}, { __mode = "k" })
@@ -3330,27 +3040,6 @@ fn read_module_permissions(module_file: &Path) -> Option<Vec<ModulePermission>> 
     }
 }
 
-/// `lua.to_value()`'s default `Options` map JSON null / Rust `Option::None`
-/// to a distinct `lua.null()` sentinel rather than real Lua `nil`, to
-/// preserve JSON round-trip fidelity, but bread never round-trips a Lua
-/// value back into JSON through mlua, so that distinction buys nothing here
-/// and only sets a trap for the ordinary Lua idiom `if not value then ...`,
-/// which silently doesn't catch the sentinel (found via a module crashing
-/// on `#value` when `active_window` was null: `not <sentinel>` is `false`,
-/// same as any other non-nil value). Every JSON/state value handed to Lua
-/// goes through this instead of a bare `to_value` call.
-fn json_to_lua<'lua, T>(lua: &'lua Lua, value: &T) -> mlua::Result<Value<'lua>>
-where
-    T: Serialize + ?Sized,
-{
-    lua.to_value_with(
-        value,
-        mlua::SerializeOptions::new()
-            .serialize_none_to_null(false)
-            .serialize_unit_to_null(false),
-    )
-}
-
 fn state_value_to_lua<'lua>(
     lua: &'lua Lua,
     state_arc: &Arc<RwLock<RuntimeState>>,
@@ -3366,18 +3055,9 @@ fn state_value_to_lua<'lua>(
         std::hint::spin_loop();
         std::thread::yield_now();
     };
-    let mut value =
-        serde_json::to_value(&*snapshot).map_err(|e| LuaError::external(e.to_string()))?;
-    if path.is_empty() {
-        return json_to_lua(lua, &value).map_err(|e| LuaError::external(e.to_string()));
-    }
-    for part in path.split('.') {
-        value = value
-            .get(part)
-            .cloned()
-            .ok_or_else(|| LuaError::external("state path not found"))?;
-    }
-    json_to_lua(lua, &value).map_err(|e| LuaError::external(e.to_string()))
+    let state = serde_json::to_value(&*snapshot).map_err(|e| LuaError::external(e.to_string()))?;
+    let found = bread_lua::lookup(&state, path).unwrap_or(&JsonValue::Null);
+    json_to_lua(lua, found)
 }
 
 fn module_store_get(
@@ -3434,19 +3114,6 @@ fn module_store_set(
         .insert(key, value);
 }
 
-fn lua_expand_path(path: &str) -> std::path::PathBuf {
-    if path == "~" {
-        if let Some(home) = dirs_home() {
-            return home;
-        }
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = dirs_home() {
-            return home.join(rest);
-        }
-    }
-    std::path::PathBuf::from(path)
-}
-
 /// POSIX single-quotes `s` for safe embedding as one token in a `sh -c`
 /// command line: used for `rules.toml`'s `run = "<script path>"` action
 /// (see `LuaEngine::load_rules_toml`), which is meant to name exactly one
@@ -3454,76 +3121,6 @@ fn lua_expand_path(path: &str) -> std::path::PathBuf {
 /// a full command line handed to the shell as-is.
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
-}
-
-fn dirs_home() -> Option<std::path::PathBuf> {
-    if let Ok(home) = std::env::var("HOME") {
-        return Some(std::path::PathBuf::from(home));
-    }
-    None
-}
-
-fn lua_machine_name() -> String {
-    if let Ok(sync_toml) = read_sync_toml() {
-        if let Some(name) = sync_toml
-            .get("machine")
-            .and_then(|m| m.get("name"))
-            .and_then(|v| v.as_str())
-        {
-            return name.to_string();
-        }
-    }
-    lua_hostname()
-}
-
-fn lua_hostname() -> String {
-    // Try gethostname via libc
-    let mut buf = [0u8; 256];
-    unsafe {
-        if libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) == 0 {
-            if let Ok(s) = std::ffi::CStr::from_ptr(buf.as_ptr() as *const libc::c_char).to_str() {
-                if !s.is_empty() {
-                    return s.to_string();
-                }
-            }
-        }
-    }
-    // Fall back to /etc/hostname
-    if let Ok(h) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = h.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("HOST"))
-        .unwrap_or_else(|_| "unknown".to_string())
-}
-
-fn lua_machine_tags() -> Vec<String> {
-    if let Ok(sync_toml) = read_sync_toml() {
-        if let Some(tags) = sync_toml
-            .get("machine")
-            .and_then(|m| m.get("tags"))
-            .and_then(|v| v.as_array())
-        {
-            return tags
-                .iter()
-                .filter_map(|v| v.as_str().map(ToString::to_string))
-                .collect();
-        }
-    }
-    vec![]
-}
-
-fn read_sync_toml() -> anyhow::Result<toml::Value> {
-    let config_dir = std::env::var("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|_| std::path::PathBuf::from(".config"));
-    let path = config_dir.join("bread").join("sync.toml");
-    let raw = std::fs::read_to_string(path)?;
-    Ok(raw.parse::<toml::Value>()?)
 }
 
 const BUILTIN_MONITORS: &str = r#"
