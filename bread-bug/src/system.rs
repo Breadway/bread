@@ -137,6 +137,11 @@ fn gpu_drivers() -> Vec<String> {
 }
 
 fn compositor() -> Option<String> {
+    // Answers only while Knead runs. The variable can outlive a session.
+    let knead = std::env::var_os("KNEAD_SOCKET");
+    if knead.is_some_and(|s| std::os::unix::net::UnixStream::connect(s).is_ok()) {
+        return Some("knead".to_string());
+    }
     let out = runcmd::run("hyprctl", &["version", "-j"], Duration::from_secs(2))?;
     let v: Value = serde_json::from_str(&out).ok()?;
     let version = v.get("version")?.as_str()?;
