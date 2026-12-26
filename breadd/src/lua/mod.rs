@@ -2524,7 +2524,7 @@ impl LuaEngine {
     /// wait helpers `bread.wait_any`/`bread.wait_all`. Composition (spawning,
     /// yielding, timeouts) is plain Lua built on the existing `bread.spawn`/
     /// `bread.on`/`bread.once`/`bread.after`/`bread.cancel`/`bread.off`
-    /// primitives from [`install_wait_helper`](Self::install_wait_helper),
+    /// primitives from [`install_shared`](Self::install_shared),
     /// mirroring how that method itself works. Only the *introspectable
     /// status* piece needs a Rust host bridge (the `__workflow_*` functions
     /// below), since `workflows.list` is served over IPC from the async side

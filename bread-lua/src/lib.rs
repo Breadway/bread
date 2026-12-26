@@ -12,7 +12,7 @@ use std::time::Duration;
 use mlua::{Lua, LuaSerdeExt, SerializeOptions, Table, Value};
 use serde::Serialize;
 
-pub use bread_shared::glob::matches_pattern;
+pub use bread_shared::{glob::matches_pattern, now_unix_ms};
 
 /// Checks everything that is shared, and then emits `bread.same.done` with
 /// `failed`, a list of what is different. Needs `on`, `once`, `off`, `after`,

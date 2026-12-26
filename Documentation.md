@@ -622,14 +622,11 @@ for the full list alongside the pre-existing methods.
 **Deferred (P1, do next if this workstream continues)**:
 - `trust = "in-process"` manifest escape hatch for latency-sensitive
   modules that want to opt back into today's D-mechanism deliberately.
-- Extracting `bread.spawn`/`bread.wait`'s embedded Lua source (currently
-  duplicated between `breadd` and `bread-module-host`) into a shared
-  `bread-shared` module so the two copies can't drift.
 - The remaining `bread.*` namespaces over RPC: `bread.state.watch` and the
   `.monitors`/`.active_workspace`/etc. shorthands, `bread.fs.exists`/
   `.readlink`/`.expand`, `bread.profile.activate`, `bread.notify`,
   `bread.machine.*`, `bread.hyprland.on_raw`, `bread.widget.*`,
-  `bread.bluetooth.*`, `bread.wait_any`/`.wait_all`/`bread.workflow.*`:
+  `bread.bluetooth.*`, `bread.filter`/`bread.workflow.*`:
   mechanically the same pattern as the ones already bridged.
 
 **Deferred (P2, explicitly out of scope for this pass)**:
