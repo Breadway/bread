@@ -14,6 +14,7 @@ pub mod bluetooth;
 pub mod filesystem;
 pub mod git;
 pub mod hyprland;
+pub mod knead;
 pub mod network;
 pub mod network_rtnetlink;
 pub mod podman;
