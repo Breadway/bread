@@ -68,7 +68,7 @@ impl Deadline {
         self
     }
 
-    fn remaining(&self) -> Result<Duration> {
+    pub(super) fn remaining(&self) -> Result<Duration> {
         if self
             .cancel
             .as_ref()
@@ -83,12 +83,12 @@ impl Deadline {
         Ok(left)
     }
 
-    fn slice(&self) -> Result<Duration> {
+    pub(super) fn slice(&self) -> Result<Duration> {
         Ok(self.remaining()?.min(SLICE).max(MIN_SLICE))
     }
 }
 
-fn is_retryable(kind: std::io::ErrorKind) -> bool {
+pub(super) fn is_retryable(kind: std::io::ErrorKind) -> bool {
     matches!(
         kind,
         std::io::ErrorKind::WouldBlock
@@ -114,7 +114,7 @@ fn sockaddr_for(socket: &Path) -> Result<libc::sockaddr_un> {
 /// `connect(2)` with the deadline applied. std's `UnixStream::connect` has no
 /// timeout and blocks while the listener's backlog is full, so the socket is
 /// created by hand: `SO_SNDTIMEO` bounds a blocking unix connect.
-fn connect_until(socket: &Path, deadline: &Deadline) -> Result<UnixStream> {
+pub(super) fn connect_until(socket: &Path, deadline: &Deadline) -> Result<UnixStream> {
     let addr = sockaddr_for(socket)?;
 
     // SAFETY: plain socket(2) call.
@@ -163,7 +163,18 @@ fn connect_until(socket: &Path, deadline: &Deadline) -> Result<UnixStream> {
     }
 }
 
+/// The socket of the compositor that is running. Hyprland's variables can
+/// outlive it, so in doubt Knead is asked whether it is there.
 pub(crate) fn request_socket() -> Result<PathBuf> {
+    let hyprland = hyprland_socket();
+    let there = hyprland.as_ref().is_ok_and(|socket| socket.exists());
+    if there && std::env::var_os("KNEAD_SOCKET").is_none() {
+        return hyprland;
+    }
+    super::knead_compat::running().map_or(hyprland, Ok)
+}
+
+fn hyprland_socket() -> Result<PathBuf> {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
 
     if let Ok(instance) = std::env::var("HYPRLAND_INSTANCE_SIGNATURE") {
@@ -241,6 +252,9 @@ pub(crate) fn request_until(socket: &Path, request: &str, deadline: &Deadline) -
         );
     }
     deadline.remaining()?;
+    if super::knead_compat::is_knead(socket) {
+        return super::knead_compat::request(socket, request, deadline);
+    }
 
     let mut stream = connect_until(socket, deadline)?;
 

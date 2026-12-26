@@ -5,8 +5,6 @@
 //! differences between one state and the next.
 
 use std::collections::BTreeMap;
-use std::env;
-use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Result};
 use bread_shared::{now_unix_ms, AdapterSource, RawEvent};
@@ -15,6 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
+
+use crate::lua::knead_compat::sockets;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Window {
@@ -31,6 +31,9 @@ struct Seen {
     workspaces: Vec<u64>,
     windows: BTreeMap<u64, Window>,
     focused: Option<u64>,
+    screens: Vec<String>,
+    /// Bars and panels, one entry for each that is open.
+    layers: Vec<String>,
 }
 
 impl Seen {
@@ -47,33 +50,62 @@ impl Seen {
                 seen.windows.insert(id, window);
             }
         }
-        for workspace in state["workspaces"].as_array().into_iter().flatten() {
-            let Some(number) = workspace["number"].as_u64() else {
-                continue;
-            };
-            seen.workspaces.push(number);
-            if workspace["active"] == true {
-                seen.active = Some(number);
-            }
-            for window in workspace["windows"].as_array().into_iter().flatten() {
-                let Some(id) = window["id"].as_u64() else {
-                    continue;
-                };
-                if let Some(known) = seen.windows.get_mut(&id) {
-                    known.workspace = Some(number);
-                }
-                if window["focused"] == true {
-                    seen.focused = Some(id);
-                }
+        let layers = state["layers"].as_array().into_iter().flatten();
+        seen.layers = layers
+            .filter_map(|l| Some(l.as_str()?.to_string()))
+            .collect();
+        let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        for screen in list(&state["screens"]) {
+            seen.screens
+                .extend(screen["name"].as_str().map(str::to_string));
+            for workspace in list(&screen["workspaces"]) {
+                seen.add_workspace(&workspace, screen["active"] == true);
             }
         }
+        // An older Knead only tells about the screen in use.
+        if seen.screens.is_empty() {
+            for workspace in list(&state["workspaces"]) {
+                seen.add_workspace(&workspace, true);
+            }
+        }
+        seen.workspaces.sort_unstable();
         seen
+    }
+
+    /// `here` is whether its screen is the one in use.
+    fn add_workspace(&mut self, workspace: &Value, here: bool) {
+        let Some(number) = workspace["number"].as_u64() else {
+            return;
+        };
+        if !self.workspaces.contains(&number) {
+            self.workspaces.push(number);
+        }
+        if here && workspace["active"] == true {
+            self.active = Some(number);
+        }
+        for window in workspace["windows"].as_array().into_iter().flatten() {
+            let Some(id) = window["id"].as_u64() else {
+                continue;
+            };
+            if let Some(known) = self.windows.get_mut(&id) {
+                known.workspace = Some(number);
+            }
+            if here && window["focused"] == true {
+                self.focused = Some(id);
+            }
+        }
     }
 
     /// What Hyprland would have said on the way from `self` to `next`.
     fn events_to(&self, next: &Self) -> Vec<(&'static str, String)> {
         let mut events = Vec::new();
         let place = |w: &Window| w.workspace.map(|n| n.to_string()).unwrap_or_default();
+        for screen in only_in(&next.screens, &self.screens) {
+            events.push(("monitoradded", screen));
+        }
+        for layer in only_in(&next.layers, &self.layers) {
+            events.push(("openlayer", layer));
+        }
         for number in &next.workspaces {
             if !self.workspaces.contains(number) {
                 events.push(("createworkspace", number.to_string()));
@@ -120,6 +152,13 @@ impl Seen {
                 events.push(("destroyworkspace", number.to_string()));
             }
         }
+        for layer in only_in(&self.layers, &next.layers) {
+            events.push(("closelayer", layer));
+        }
+        for screen in only_in(&self.screens, &next.screens) {
+            events.push(("monitorremoved", screen.clone()));
+            events.push(("monitorremovedv2", format!("0,{screen},")));
+        }
         events
     }
 
@@ -129,6 +168,7 @@ impl Seen {
             .focused
             .and_then(|id| Some((id, self.windows.get(&id)?)));
         json!({
+            "monitors": self.screens.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>(),
             "workspaces": self.workspaces.iter().map(|n| workspace(*n)).collect::<Vec<_>>(),
             "active_workspace": self.active.map(workspace),
             "active_window": window.map(|(id, w)| json!({
@@ -138,18 +178,17 @@ impl Seen {
     }
 }
 
-/// Knead's sockets, most likely first.
-fn sockets() -> Vec<PathBuf> {
-    if let Some(named) = env::var_os("KNEAD_SOCKET") {
-        return vec![named.into()];
+/// What is in `these` more often than in `those`.
+fn only_in(these: &[String], those: &[String]) -> Vec<String> {
+    let mut left = those.to_vec();
+    let mut extra = Vec::new();
+    for name in these {
+        match left.iter().position(|n| n == name) {
+            Some(at) => drop(left.swap_remove(at)),
+            None => extra.push(name.clone()),
+        }
     }
-    let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-    let ours = |path: &PathBuf| {
-        let name = path.file_name().and_then(|n| n.to_str());
-        name.is_some_and(|n| n.starts_with("knead-") && n.ends_with(".sock"))
-    };
-    let entries = std::fs::read_dir(runtime).into_iter().flatten().flatten();
-    entries.map(|e| e.path()).filter(ours).collect()
+    extra
 }
 
 /// A running Knead. A socket left behind by an old one does not answer.
@@ -189,6 +228,11 @@ pub async fn follow(mut stream: UnixStream, tx: &mpsc::Sender<RawEvent>) -> Resu
 
     while let Some(line) = lines.next_line().await? {
         let event: Value = serde_json::from_str(&line)?;
+        if event["event"] == "reloaded" {
+            let payload =
+                json!({ "kind": "configreloaded", "raw": "configreloaded>>", "data": "" });
+            send(tx, "hyprland.event", payload).await?;
+        }
         if event["event"] != "state" {
             continue;
         }
@@ -277,6 +321,35 @@ mod tests {
         let snapshot = state(1, &[(1, &[255])], 255, &[255]).snapshot();
         assert_eq!(snapshot["active_window"]["address"], "0xff");
         assert_eq!(snapshot["active_workspace"]["name"], "1");
-        assert!(snapshot.get("monitors").is_none());
+    }
+
+    #[test]
+    fn screens_and_panels_are_reported() {
+        let state = |screens: &[&str], layers: &[&str]| {
+            let one = |name: &&str| json!({ "name": name, "active": *name == "eDP-1", "workspaces": [{ "number": 1, "active": true }] });
+            let screens: Vec<Value> = screens.iter().map(one).collect();
+            Seen::read(&json!({ "screens": screens, "layers": layers }))
+        };
+        let alone = state(&["eDP-1"], &["bar"]);
+        let docked = state(&["DVI-I-1", "eDP-1"], &["bar", "bar", "find"]);
+        assert_eq!(
+            alone.events_to(&docked),
+            vec![
+                ("monitoradded", "DVI-I-1".to_string()),
+                ("openlayer", "bar".to_string()),
+                ("openlayer", "find".to_string()),
+            ]
+        );
+        let kinds: Vec<_> = docked.events_to(&alone).iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            kinds,
+            [
+                "closelayer",
+                "closelayer",
+                "monitorremoved",
+                "monitorremovedv2"
+            ]
+        );
+        assert_eq!(docked.snapshot()["monitors"][0]["name"], "DVI-I-1");
     }
 }

@@ -29,6 +29,7 @@ use crate::module_host::{self, ModuleHostOutcome, ModuleHostRegistry};
 use bread_shared::now_unix_ms;
 
 pub(crate) mod hyprland_compat;
+pub(crate) mod knead_compat;
 
 #[cfg(test)]
 mod module_store_tests {
