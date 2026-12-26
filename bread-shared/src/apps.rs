@@ -11,7 +11,7 @@
 /// (commands) namespaces.
 pub const KNOWN_APPS: &[&str] = &[
     "clip", "pad", "bar", "box", "lock", "mon", "paper", "search", "shot", "arr", "crumbs", "help",
-    "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings",
+    "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings", "phone",
 ];
 
 /// Daemon-internal domains that are reserved and can never be claimed as an
@@ -141,6 +141,7 @@ mod tests {
     fn known_apps_are_recognized() {
         assert!(is_known_app("clip"));
         assert!(is_known_app("bakery"));
+        assert!(is_known_app("phone"));
         assert!(is_known_app("cloud"));
         assert!(is_known_app("ram"));
         assert!(is_known_app("crust"));
@@ -257,6 +258,7 @@ mod tests {
     fn validate_command_event_accepts_known_app_with_verb() {
         assert!(validate_command_event("bread.command.clip.clear"));
         assert!(validate_command_event("bread.command.cast.start"));
+        assert!(validate_command_event("bread.command.phone.control"));
         assert!(validate_command_event("bread.command.clip.stack.clear"));
     }
 
