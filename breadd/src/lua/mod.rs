@@ -3882,7 +3882,8 @@ function M.on_load()
     bread.on("bread.window.opened", function(event)
         for _, rule in ipairs(rules) do
             if event.data and event.data.class and event.data.class:match(rule.app) then
-                local address = event.data.address or ""
+                -- Events leave out the 0x that selectors need.
+                local address = "0x" .. (event.data.address or ""):gsub("^0x", "")
                 local ok, err = pcall(bread.hyprland.dispatch, "movetoworkspacesilent", rule.workspace .. ",address:" .. address)
                 if not ok then
                     bread.warn("bread.workspaces: pinning " .. address .. " to workspace " .. tostring(rule.workspace) .. " failed: " .. tostring(err))

@@ -242,7 +242,7 @@ impl EventNormalizer {
                 self.emit_hyprland_dual("bread.window.focus.changed", raw.payload.clone(), raw)
             }
             "activewindowv2" => {
-                let fields = split_hyprland_fields(data);
+                let fields = split_hyprland_fields(data, 1);
                 self.emit_hyprland_dual(
                     "bread.window.focused",
                     json!({
@@ -252,7 +252,7 @@ impl EventNormalizer {
                 )
             }
             "openwindow" => {
-                let fields = split_hyprland_fields(data);
+                let fields = split_hyprland_fields(data, 4);
                 self.emit_hyprland_dual(
                     "bread.window.opened",
                     json!({
@@ -265,7 +265,7 @@ impl EventNormalizer {
                 )
             }
             "closewindow" => {
-                let fields = split_hyprland_fields(data);
+                let fields = split_hyprland_fields(data, 1);
                 self.emit_hyprland_dual(
                     "bread.window.closed",
                     json!({ "address": fields.first().unwrap_or(&"") }),
@@ -273,7 +273,7 @@ impl EventNormalizer {
                 )
             }
             "movewindow" => {
-                let fields = split_hyprland_fields(data);
+                let fields = split_hyprland_fields(data, 2);
                 self.emit_hyprland_dual(
                     "bread.window.moved",
                     json!({
@@ -731,11 +731,13 @@ impl EventNormalizer {
     }
 }
 
-fn split_hyprland_fields(data: &str) -> Vec<&str> {
+/// Hyprland separates fields with commas. The last one, such as a title, may
+/// have commas of its own.
+fn split_hyprland_fields(data: &str, count: usize) -> Vec<&str> {
     if data.is_empty() {
         return Vec::new();
     }
-    data.split(">>").collect()
+    data.splitn(count, ',').collect()
 }
 
 // ─── Power helpers ────────────────────────────────────────────────────
@@ -1014,7 +1016,7 @@ mod tests {
         let ev = raw(
             AdapterSource::Hyprland,
             "hypr",
-            json!({"kind": "openwindow", "data": "0xabc>>2>>firefox>>Mozilla Firefox"}),
+            json!({"kind": "openwindow", "data": "0xabc,2,firefox,Mozilla Firefox"}),
             1,
         );
         let out = n.normalize(&ev);
@@ -1140,7 +1142,7 @@ mod tests {
             ),
             (
                 "openwindow",
-                "0xabc>>2>>firefox>>Mozilla Firefox",
+                "0xabc,2,firefox,Mozilla Firefox",
                 "bread.window.opened",
                 "bread.hyprland.window.opened",
             ),
@@ -1249,7 +1251,7 @@ mod tests {
             ),
             (
                 "openwindow",
-                "0xabc>>2>>firefox>>Mozilla Firefox",
+                "0xabc,2,firefox,Mozilla Firefox",
                 "bread.window.opened",
                 "bread.hyprland.window.opened",
             ),
@@ -1316,7 +1318,7 @@ mod tests {
             ("monitorremoved", "HDMI-A-1"),
             ("activewindow", "firefox,Mozilla Firefox"),
             ("activewindowv2", "0xdead"),
-            ("openwindow", "0xabc>>2>>firefox>>Mozilla Firefox"),
+            ("openwindow", "0xabc,2,firefox,Mozilla Firefox"),
             ("closewindow", "0xabc"),
             ("movewindow", "0xabc,2"),
         ];
@@ -1938,8 +1940,8 @@ mod tests {
 
     #[test]
     fn split_fields_handles_empty_and_single() {
-        assert!(split_hyprland_fields("").is_empty());
-        assert_eq!(split_hyprland_fields("only"), vec!["only"]);
-        assert_eq!(split_hyprland_fields("a>>b>>c"), vec!["a", "b", "c"]);
+        assert!(split_hyprland_fields("", 4).is_empty());
+        assert_eq!(split_hyprland_fields("only", 4), vec!["only"]);
+        assert_eq!(split_hyprland_fields("a,b,c, d", 3), vec!["a", "b", "c, d"]);
     }
 }

@@ -45,7 +45,12 @@ end
 
 local function find_window(selector)
     local kind, value = tostring(selector):match("^(%a+):(.*)$")
-    local wanted = tonumber(kind == "address" and value or selector)
+    local wanted
+    if kind == "address" then
+        wanted = tonumber((value:gsub("^0x", "")), 16)
+    else
+        wanted = tonumber(selector)
+    end
     return each_window(function(window, about, space, screen)
         local text = kind == "class" and about.app or kind == "title" and about.title
         if window.id == wanted or (text and text == value) then
