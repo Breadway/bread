@@ -23,55 +23,34 @@ pub fn matches_pattern(pattern: &str, event_name: &str) -> bool {
     matches_glob(pattern.as_bytes(), event_name.as_bytes())
 }
 
+/// Walks the pattern once, so many wildcards cost no more than few.
 fn matches_glob(pattern: &[u8], text: &[u8]) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
+    // `reached[i]` means the pattern so far can match the first `i` bytes.
+    let mut reached = vec![false; text.len() + 1];
+    reached[0] = true;
+    let mut at = 0;
+    while at < pattern.len() {
+        let mut next = vec![false; text.len() + 1];
+        if pattern[at] == b'*' {
+            let deep = pattern.get(at + 1) == Some(&b'*');
+            at += usize::from(deep);
+            next[0] = reached[0];
+            for i in 0..text.len() {
+                next[i + 1] = reached[i + 1] || (next[i] && (deep || text[i] != b'.'));
+            }
+        } else {
+            for i in 0..text.len() {
+                let same = match pattern[at] {
+                    b'?' => text[i] != b'.',
+                    byte => text[i] == byte,
+                };
+                next[i + 1] = reached[i] && same;
+            }
+        }
+        reached = next;
+        at += 1;
     }
-
-    if pattern.len() >= 2 && pattern[0] == b'*' && pattern[1] == b'*' {
-        let mut idx = 2;
-        while pattern.len() >= idx + 2 && pattern[idx] == b'*' && pattern[idx + 1] == b'*' {
-            idx += 2;
-        }
-        let rest = &pattern[idx..];
-        if rest.is_empty() {
-            return true;
-        }
-        for offset in 0..=text.len() {
-            if matches_glob(rest, &text[offset..]) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    match pattern[0] {
-        b'*' => {
-            let mut offset = 0;
-            loop {
-                if matches_glob(&pattern[1..], &text[offset..]) {
-                    return true;
-                }
-                if offset == text.len() || text[offset] == b'.' {
-                    break;
-                }
-                offset += 1;
-            }
-            false
-        }
-        b'?' => {
-            if text.is_empty() || text[0] == b'.' {
-                return false;
-            }
-            matches_glob(&pattern[1..], &text[1..])
-        }
-        ch => {
-            if text.first().copied() != Some(ch) {
-                return false;
-            }
-            matches_glob(&pattern[1..], &text[1..])
-        }
-    }
+    reached[text.len()]
 }
 
 #[cfg(test)]
@@ -171,5 +150,11 @@ mod tests {
             "bread.*.connected",
             "bread.alpha.beta.connected"
         ));
+    }
+
+    #[test]
+    fn many_wildcards_do_not_take_for_ever() {
+        assert!(!matches_pattern(&"**a".repeat(30), &"a".repeat(29)));
+        assert!(matches_pattern(&"**a".repeat(30), &"a".repeat(30)));
     }
 }

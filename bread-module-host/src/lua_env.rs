@@ -26,6 +26,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use bread_lua::to_lua;
 use bread_shared::permissions::{COMPOSITOR_FUNCTIONS, KNEAD_FUNCTIONS};
 use bread_shared::{BreadEvent, ModulePermission, PermissionKind};
 use mlua::{Error as LuaError, Function, Lua, LuaSerdeExt, RegistryKey, Table, Value as LuaValue};
@@ -38,84 +39,6 @@ use crate::io::{call, IoCommand};
 /// same-host Unix socket hop: this exists to fail loudly if the connection
 /// wedges rather than to accommodate genuinely slow calls.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Pure-Lua `bread.spawn`/`bread.wait` sugar, copied verbatim from
-/// `breadd/src/lua/mod.rs`'s `install_wait_helper`. It only depends on
-/// `coroutine` plus `bread.once`/`bread.on`/`bread.after`/`bread.cancel`,
-/// all of which this module provides as RPC-backed bindings above, so the
-/// suspension mechanism works unmodified against a remote event source.
-///
-/// Deliberately duplicated rather than shared: extracting this into
-/// `bread-shared` (so `breadd` and `bread-module-host` load the same
-/// constant instead of two hand-kept-in-sync copies) is flagged as
-/// follow-up work in `Documentation.md`: doing it here would also require
-/// making `breadd`'s currently-private `const BUILTIN_*`/wait-helper
-/// strings public, which is a larger refactor than this workstream's time
-/// budget covers.
-const WAIT_HELPER: &str = r#"
-bread.spawn = function(fn)
-    local co = coroutine.create(fn)
-    local ok, err = coroutine.resume(co)
-    if not ok then
-        error(err)
-    end
-end
-
-bread.wait = function(pattern, opts)
-    if type(pattern) ~= "string" then
-        error("bread.wait requires a pattern string")
-    end
-    opts = opts or {}
-    local co = coroutine.running()
-    if not co then
-        error("bread.wait must be called inside a coroutine")
-    end
-    local id
-    local timer
-    id = bread.once(pattern, function(event)
-        if timer then
-            bread.cancel(timer)
-        end
-        coroutine.resume(co, event)
-    end)
-    if opts.timeout then
-        timer = bread.after(opts.timeout, function()
-            bread.off(id)
-            coroutine.resume(co, nil)
-        end)
-    end
-    return coroutine.yield()
-end
-"#;
-
-fn json_to_lua<'lua>(lua: &'lua Lua, value: &JsonValue) -> mlua::Result<LuaValue<'lua>> {
-    Ok(match value {
-        JsonValue::Null => LuaValue::Nil,
-        JsonValue::Bool(b) => LuaValue::Boolean(*b),
-        JsonValue::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                LuaValue::Integer(i)
-            } else {
-                LuaValue::Number(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        JsonValue::String(s) => LuaValue::String(lua.create_string(s)?),
-        JsonValue::Array(arr) => {
-            let tbl = lua.create_table()?;
-            for (i, v) in arr.iter().enumerate() {
-                tbl.set(i + 1, json_to_lua(lua, v)?)?;
-            }
-            LuaValue::Table(tbl)
-        }
-        JsonValue::Object(obj) => {
-            let tbl = lua.create_table()?;
-            for (k, v) in obj.iter() {
-                tbl.set(k.clone(), json_to_lua(lua, v)?)?;
-            }
-            LuaValue::Table(tbl)
-        }
-    })
-}
 
 /// The Lua VM plus the bookkeeping needed to route `ModuleHostPush`
 /// messages to the right registered callback. Lives entirely on one thread
@@ -150,7 +73,6 @@ impl ModuleHostLua {
             module_table_key.clone(),
         )?;
         Self::install_logging(&lua, &bread, cmd_tx.clone())?;
-        Self::install_json(&lua, &bread)?;
         Self::install_events(&lua, &bread, cmd_tx.clone(), handlers.clone())?;
         Self::install_timers(&lua, &bread, cmd_tx.clone(), handlers.clone())?;
         Self::install_emit(&lua, &bread, cmd_tx.clone())?;
@@ -162,10 +84,8 @@ impl ModuleHostLua {
         Self::install_compositor(&lua, &bread, cmd_tx.clone(), &granted)?;
         Self::install_hyprland(&lua, &bread, cmd_tx, &granted)?;
 
+        bread_lua::install_helpers(&lua, &bread)?;
         lua.globals().set("bread", bread)?;
-        lua.load(WAIT_HELPER)
-            .set_name("<bread-module-host wait helper>")
-            .exec()?;
 
         Ok(Self {
             lua,
@@ -203,7 +123,7 @@ impl ModuleHostLua {
             let store_get = store.clone();
             let get_fn = lua.create_function(move |lua, key: String| {
                 match store_get.borrow().get(&key) {
-                    Some(v) => json_to_lua(lua, v),
+                    Some(v) => to_lua(lua, v),
                     None => Ok(LuaValue::Nil),
                 }
             })?;
@@ -229,35 +149,10 @@ impl ModuleHostLua {
     }
 
     fn install_logging(lua: &Lua, bread: &Table, cmd_tx: mpsc::Sender<IoCommand>) -> Result<()> {
-        for (name, method) in [
-            ("log", "module_host.log"),
-            ("warn", "module_host.warn"),
-            ("error", "module_host.error"),
-        ] {
-            let cmd_tx = cmd_tx.clone();
-            let f = lua.create_function(move |_, message: String| {
-                let _ = call(&cmd_tx, method, json!({ "message": message }), RPC_TIMEOUT);
-                Ok(())
-            })?;
-            bread.set(name, f)?;
-        }
-        Ok(())
-    }
-
-    fn install_json(lua: &Lua, bread: &Table) -> Result<()> {
-        let json_tbl = lua.create_table()?;
-        let decode_fn =
-            lua.create_function(
-                |lua, s: String| match serde_json::from_str::<JsonValue>(&s) {
-                    Ok(v) => Ok((json_to_lua(lua, &v)?, LuaValue::Nil)),
-                    Err(e) => Ok((
-                        LuaValue::Nil,
-                        LuaValue::String(lua.create_string(e.to_string())?),
-                    )),
-                },
-            )?;
-        json_tbl.set("decode", decode_fn)?;
-        bread.set("json", json_tbl)?;
+        bread_lua::install_logging(lua, bread, move |level, text| {
+            let method = format!("module_host.{level}");
+            let _ = call(&cmd_tx, &method, json!({ "message": text }), RPC_TIMEOUT);
+        })?;
         Ok(())
     }
 
@@ -318,7 +213,9 @@ impl ModuleHostLua {
         ] {
             let cmd_tx = cmd_tx.clone();
             let handlers = handlers.clone();
-            let f = lua.create_function(move |lua, (delay_ms, callback): (u64, Function)| {
+            let f = lua.create_function(move |lua, (delay, callback): (f64, Function)| {
+                let delay = bread_lua::delay(delay, name == "every")?;
+                let delay_ms = delay.as_millis() as u64;
                 let result = call(&cmd_tx, method, json!({ param_key: delay_ms }), RPC_TIMEOUT)
                     .map_err(LuaError::external)?;
                 let id = result
@@ -352,10 +249,7 @@ impl ModuleHostLua {
     fn install_emit(lua: &Lua, bread: &Table, cmd_tx: mpsc::Sender<IoCommand>) -> Result<()> {
         let emit_fn =
             lua.create_function(move |lua, (event, data): (String, Option<LuaValue>)| {
-                let data_json: JsonValue = match data {
-                    Some(v) => lua.from_value(v).unwrap_or(JsonValue::Null),
-                    None => json!({}),
-                };
+                let data_json = bread_lua::event_data(lua, data.unwrap_or(LuaValue::Nil));
                 call(
                     &cmd_tx,
                     "module_host.emit",
@@ -394,7 +288,7 @@ impl ModuleHostLua {
             )
             .map_err(LuaError::external)?;
             match result.get("value") {
-                Some(v) => json_to_lua(lua, v),
+                Some(v) => to_lua(lua, v),
                 None => Ok(LuaValue::Nil),
             }
         })?;
@@ -429,7 +323,7 @@ impl ModuleHostLua {
                         let params = json!({ "method": method, "args": args });
                         let result = call(&tx, "module_host.compositor", params, RPC_TIMEOUT)
                             .map_err(LuaError::external)?;
-                        json_to_lua(lua, result.get("value").unwrap_or(&JsonValue::Null))
+                        to_lua(lua, result.get("value").unwrap_or(&JsonValue::Null))
                     })?,
                 )?;
             }
@@ -522,7 +416,7 @@ impl ModuleHostLua {
                     )
                     .map_err(LuaError::external)?;
                     match result.get("value") {
-                        Some(v) => json_to_lua(lua, v),
+                        Some(v) => to_lua(lua, v),
                         None => Ok(LuaValue::Nil),
                     }
                 })?,
@@ -689,7 +583,7 @@ impl ModuleHostLua {
     }
 
     fn call_event_handler(&self, func: &Function, event: &BreadEvent) -> mlua::Result<()> {
-        let data = json_to_lua(&self.lua, &event.data)?;
+        let data = to_lua(&self.lua, &event.data)?;
         let evt_tbl = self.lua.create_table()?;
         evt_tbl.set("event", event.event.clone())?;
         evt_tbl.set("data", data)?;

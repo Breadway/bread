@@ -1,0 +1,15 @@
+[package]
+name = "bread-lua"
+version = "0.10.1"
+edition = "2021"
+description = "The part of the bread Lua API that breadd, its module host and Knead share"
+
+[dependencies]
+bread-shared = { path = "../bread-shared" }
+serde.workspace = true
+serde_json.workspace = true
+mlua = { version = "0.9", features = ["lua54", "vendored", "serialize"] }
+toml = "0.8"
+
+[dev-dependencies]
+tempfile.workspace = true

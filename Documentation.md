@@ -528,12 +528,8 @@ in-process bindings. Covered:
 - **Baseline**, always present: `bread.on`/`.once`/`.off`/`.emit`,
   `bread.after`/`.every`/`.cancel`, `bread.json.decode`, `bread.module`
   (with a process-local `.store`; see the note below), `bread.log`/
-  `.warn`/`.error`. Also `bread.spawn`/`bread.wait`: the same pure-Lua
-  coroutine sugar `breadd`'s own `install_wait_helper` uses, since it's
-  built entirely on top of `on`/`once`/`after`/`cancel`, all of which are
-  bridged; the source is currently duplicated between `breadd` and
-  `bread-module-host` rather than extracted to `bread-shared` (flagged as
-  follow-up below).
+  `.warn`/`.error`. Also `bread.spawn`/`.wait`/`.wait_any`/`.wait_all`/
+  `.debounce`, which come from the `bread-lua` crate as they do in the daemon.
 - **Gated**, mirroring the permission table above: `bread.fs.read`/
   `.write` (`fs.read`/`fs.write`), `bread.exec`/`.exec_capture` (`exec`),
   `bread.state.get` (`state.read`).
@@ -550,7 +546,7 @@ same event broadcast every other IPC subscriber reads from.
 `.expand`, `bread.profile.activate`, `bread.notify`, `bread.machine.*`,
 `bread.hyprland.on_raw` (subscribe with `bread.on("bread.hyprland.*", ...)`
 instead), `bread.widget.*`, `bread.bluetooth.*`,
-`bread.wait_any`/`.wait_all`/`bread.workflow.*`. These namespaces are
+`bread.filter`/`bread.workflow.*`. These namespaces are
 simply absent (`nil`) from an out-of-process module's `bread` table
 regardless of what the manifest grants: a real coverage gap versus the
 in-process mechanism, not a permission-check bug.
@@ -664,6 +660,25 @@ for the full list alongside the pre-existing methods.
 ## Dictionary: Lua API
 
 Every API is exposed through the `bread` global table.
+
+### Where a script runs
+
+Each script runs in exactly one place, and its folder says which:
+
+| Folder | Runs in | For |
+|---|---|---|
+| `~/.config/bread/` | breadd, or a sandboxed process of its own | Devices, power, network, widgets, workflows, and anything slow |
+| `~/.config/knead/` | Knead, the compositor | Keys, window rules, looks, and what has to happen within a frame |
+
+Neither reads the other's folder. What both have behaves the same, since it
+comes from one crate, `bread-lua`: events and their patterns, timers, `emit`,
+`spawn`, `wait`, `wait_any`, `wait_all`, `debounce`, `json`, logging, `machine`,
+the reading half of `fs`, and `state.get`. `bread-lua/src/same.lua` is a script
+that breadd, its module host and Knead all have to pass in their tests.
+
+Scripts in Knead have time and memory limits, and can use nothing that waits,
+such as `exec_capture`. To make the two work together, send events: breadd
+passes on what Knead tells it, and `bread.knead.act` works from breadd.
 
 ### Module declaration
 
@@ -898,6 +913,8 @@ local monitors = bread.state.get("monitors")
 local online   = bread.state.get("network.online")
 ```
 
+Returns `nil` if there is nothing at that path.
+
 #### Typed shorthands
 
 ```lua
@@ -976,7 +993,7 @@ Calling `bread.notify` emits `bread.notify.sent` with `{ title, message, urgency
 Run once after a delay.
 
 #### `bread.every(interval_ms, fn) -> id`
-Run on a repeating interval.
+Run on a repeating interval, of 10 ms or more.
 
 #### `bread.cancel(id)`
 Cancel a timer created by `after` or `every`. Timers are also cancelled automatically on reload.
@@ -1014,7 +1031,8 @@ Returns true if the machine has the given tag.
 Write a file. Creates parent directories as needed. `~` is expanded.
 
 #### `bread.fs.read(path) -> string | nil`
-Read a file. Returns `nil` if the file does not exist. `~` is expanded.
+Read a file. Returns `nil` if the file does not exist, is not a plain file, or
+is longer than 64 MB. `~` is expanded.
 
 #### `bread.fs.exists(path) -> bool`
 Returns true if the path exists. `~` is expanded.
@@ -1029,7 +1047,8 @@ target itself, not a file to read.
 Expand `~` to the home directory.
 
 #### `bread.json.decode(str) -> table | nil`
-Parse a JSON string into a Lua table. Returns `nil` on malformed input.
+Parse a JSON string into a Lua table. Returns `nil` and the reason on malformed
+input.
 Pairs naturally with `bread.exec_capture` for consuming JSON output from a
 CLI (e.g. `kitty @ ls`).
 

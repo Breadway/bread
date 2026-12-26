@@ -350,10 +350,8 @@ impl Server {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                match self.state_handle.state_get(&key).await {
-                    Some(v) => Ok(json!({ "value": v })),
-                    None => Err("state path not found".to_string()),
-                }
+                // Nothing there is `nil`, as it is in the daemon's own Lua.
+                Ok(json!({ "value": self.state_handle.state_get(&key).await }))
             }
             "module_host.emit" => {
                 let event = req
