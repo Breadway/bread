@@ -155,6 +155,7 @@ where
             "workspace": m["activeWorkspace"]["id"],
             "focused": m["focused"] == true,
             "enabled": m["disabled"] != true,
+            "modes": m["availableModes"],
         })
     };
     Ok(list(send, "j/monitors all")?.iter().map(one).collect())
@@ -364,7 +365,8 @@ mod tests {
                 "j/version" => json!({ "version": "0.57.2" }).to_string(),
                 "j/activewindow" => json!({ "address": "0xa1" }).to_string(),
                 "j/monitors" | "j/monitors all" => json!([
-                    { "id": 0, "name": "eDP-1", "focused": true, "activeWorkspace": { "id": 2 } },
+                    { "id": 0, "name": "eDP-1", "focused": true, "activeWorkspace": { "id": 2 },
+                      "availableModes": ["1920x1200@60.00Hz"] },
                     { "id": 1, "name": "DVI-I-1", "focused": false, "activeWorkspace": { "id": 3 } },
                 ])
                 .to_string(),
@@ -415,6 +417,8 @@ mod tests {
             .collect();
         assert_eq!(shown, [(true, true), (true, false), (false, false)]);
         assert_eq!(hyprland(true, "name", Value::Null).0.unwrap(), "hyprland");
+        let monitors = hyprland(true, "monitors", Value::Null).0.unwrap();
+        assert_eq!(monitors[0]["modes"][0], "1920x1200@60.00Hz");
     }
 
     #[test]

@@ -1064,7 +1064,7 @@ bread.compositor.screens(false)                  -- turn every screen off
 |---|---|
 | Window | `id`, `app`, `title`, `pid`, `workspace`, `monitor`, `x`, `y`, `width`, `height`, `floating`, `fullscreen`, `focused` |
 | Workspace | `id`, `name`, `monitor`, `windows`, `visible`, `active` |
-| Monitor | `name`, `width`, `height`, `refresh_rate`, `x`, `y`, `scale`, `transform`, `workspace`, `focused`, `enabled` |
+| Monitor | `name`, `width`, `height`, `refresh_rate`, `x`, `y`, `scale`, `transform`, `workspace`, `focused`, `enabled`, `modes` (such as `1920x1080@60.00Hz`) |
 
 - Actions raise an error if they are refused, or if the window or monitor does
   not exist. Use `pcall` if that should not end your handler.
