@@ -1,0 +1,377 @@
+import { Icons } from "icons.slint";
+import { Theme } from "theme.slint";
+
+export component Glyph inherits Rectangle {
+    in property <string> name;
+    in property <color> tint: Theme.fg;
+    in property <length> size: 16px;
+    width: size;
+    height: size;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        property <string> own: Theme.glyphs == 0 ? "" : Theme.glyph(root.name, Theme.glyphs);
+        commands: self.own != "" ? self.own : Icons.named(root.name);
+        stroke: root.tint;
+        stroke-width: min(root.size / 24, 1px + root.size / 60) * Theme.icon-line;
+        stroke-line-cap: round;
+    }
+}
+
+export component Words inherits Text {
+    color: Theme.fg;
+    font-family: Theme.font;
+    font-size: Theme.text-body;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+export component Note inherits Words {
+    color: Theme.mute;
+    font-size: Theme.text-note;
+}
+
+export component Label inherits Words {
+    color: Theme.mute;
+    font-size: Theme.text-label;
+}
+
+// Read-only text that can be selected and copied.
+export component Selectable inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in-out property <brush> ink <=> input.color;
+    in-out property <string> font-family <=> input.font-family;
+    in-out property <length> font-size <=> input.font-size;
+    in-out property <TextWrap> wrap <=> input.wrap;
+    border-radius: Theme.radius-bar;
+    border-width: input.has-focus ? Theme.border-thin : Theme.border-none;
+    border-color: Theme.accent;
+    HorizontalLayout {
+        input := TextInput {
+            read-only: true;
+            single-line: false;
+            wrap: word-wrap;
+            color: Theme.fg;
+            font-family: Theme.font;
+            font-size: Theme.text-body;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on;
+        }
+    }
+}
+
+// The focus ring, just outside what it is around.
+export component Ring inherits Rectangle {
+    in property <bool> shown;
+    in property <length> corner;
+    in property <length> around-width;
+    in property <length> around-height;
+    x: -Theme.border-focus - Theme.space-adjacent;
+    y: self.x;
+    width: around-width - 2 * self.x;
+    height: around-height - 2 * self.y;
+    border-radius: corner - self.x;
+    border-width: shown ? Theme.border-focus : Theme.border-none;
+    border-color: Theme.fg;
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    public function take-focus() { keys.focus(); }
+    height: Theme.size-button;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius-control;
+    background: primary
+        ? (press.has-hover && enabled ? Theme.accent.mix(Theme.fg, 85%) : Theme.accent)
+        : (press.has-hover && enabled ? Theme.button-hover : Theme.raise2);
+    opacity: enabled ? 1 : Theme.opacity-disabled;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    animate background { duration: Theme.fade; }
+    HorizontalLayout {
+        padding-left: Theme.space-wider;
+        padding-right: Theme.space-wider;
+        alignment: center;
+        Words {
+            text: root.text;
+            color: root.primary ? Theme.on : Theme.fg;
+            wrap: no-wrap;
+        }
+    }
+    press := TouchArea {
+        y: (parent.height - self.height) / 2;
+        height: max(parent.height, Theme.touch-target);
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    keys := FocusScope {
+        width: 0;
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Ring { shown: keys.has-focus; corner: root.border-radius; around-width: root.width; around-height: root.height; }
+}
+
+// A view title, with a note under it and the step at the end.
+export component Title inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> note;
+    in property <string> end;
+    min-height: 36px;
+    spacing: Theme.space-wider;
+    VerticalLayout {
+        alignment: center;
+        spacing: Theme.space-adjacent;
+        horizontal-stretch: 1;
+        Words { text: root.text; font-size: Theme.text-heading; accessible-role: AccessibleRole.text; }
+        if root.note != "": Note { text: root.note; }
+    }
+    if root.end != "": Note {
+        text: root.end;
+        horizontal-stretch: 0;
+        wrap: no-wrap;
+        vertical-alignment: top;
+    }
+}
+
+export component Card inherits Rectangle {
+    border-radius: Theme.radius-card;
+    background: Theme.raise;
+    VerticalLayout {
+        padding: Theme.space-wider;
+        spacing: Theme.space-snug;
+        @children
+    }
+}
+
+// A short reassurance with a shield.
+export component Notice inherits HorizontalLayout {
+    in property <string> text;
+    spacing: Theme.space-large;
+    VerticalLayout {
+        alignment: start;
+        horizontal-stretch: 0;
+        Glyph { name: "shield"; tint: Theme.mute; }
+    }
+    Note { text: root.text; horizontal-stretch: 1; }
+}
+
+// Scrolls what it holds. The wheel, a drag, and when focused the arrows.
+export component Scroller inherits Rectangle {
+    public function take-focus() { keys.focus(); }
+    function by(distance: length) {
+        flick.content-y = clamp(flick.content-y + distance, min(0px, flick.height - flick.content-height), 0px);
+    }
+    vertical-stretch: 1;
+    // The room beside the content is for the scroll bar, so the content still
+    // lines up with what is above and below.
+    keys := FocusScope {
+        x: -Theme.space-base;
+        width: parent.width + 2 * Theme.space-base;
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) { root.by(Theme.size-row); return accept; }
+            if (event.text == Key.DownArrow) { root.by(-Theme.size-row); return accept; }
+            if (event.text == Key.PageUp) { root.by(flick.height); return accept; }
+            if (event.text == Key.PageDown) { root.by(-flick.height); return accept; }
+            return reject;
+        }
+        flick := Flickable {
+            content-width: self.width;
+            content-height: max(self.height, body.preferred-height);
+            body := VerticalLayout {
+                width: flick.width;
+                height: flick.content-height;
+                alignment: start;
+                spacing: Theme.space-base;
+                padding-left: Theme.space-base;
+                padding-right: Theme.space-base;
+                padding-top: Theme.space-snug;
+                padding-bottom: Theme.space-snug;
+                @children
+            }
+        }
+    }
+    if keys.has-focus: Rectangle {
+        x: -Theme.space-base;
+        width: parent.width + 2 * Theme.space-base;
+        border-radius: Theme.radius-card;
+        border-width: Theme.border-thin;
+        border-color: Theme.accent;
+    }
+    if flick.content-height > flick.height: Rectangle {
+        x: parent.width + Theme.space-tight;
+        y: -flick.content-y / flick.content-height * parent.height;
+        width: 4px;
+        height: flick.height / flick.content-height * parent.height;
+        border-radius: Theme.radius-dot;
+        background: Theme.raise2;
+    }
+}
+
+// One choice out of a few. A single stop for Tab, and the arrows move in it.
+export component Choices inherits VerticalLayout {
+    in property <[string]> options;
+    in-out property <int> chosen;
+    public function take-focus() { keys.focus(); }
+    function choose(index: int) { root.chosen = clamp(index, 0, root.options.length - 1); }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) { root.choose(root.chosen - 1); return accept; }
+            if (event.text == Key.DownArrow) { root.choose(root.chosen + 1); return accept; }
+            return reject;
+        }
+        VerticalLayout {
+            spacing: Theme.space-tight;
+            for text[index] in root.options: Rectangle {
+                height: Theme.size-row;
+                border-radius: Theme.radius-row;
+                background: root.chosen == index ? Theme.raise2 : press.has-hover ? Theme.raise : transparent;
+                accessible-role: button;
+                accessible-label: text;
+                accessible-checkable: true;
+                accessible-checked: root.chosen == index;
+                accessible-action-default => { root.choose(index); }
+                HorizontalLayout {
+                    padding-left: Theme.space-large;
+                    padding-right: Theme.space-large;
+                    spacing: Theme.space-wider;
+                    Words { text: text; horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph { name: root.chosen == index ? "check" : ""; tint: Theme.accent; }
+                    }
+                }
+                press := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.choose(index); }
+                }
+                Ring {
+                    shown: keys.has-focus && root.chosen == index;
+                    corner: Theme.radius-row;
+                    around-width: parent.width;
+                    around-height: parent.height;
+                }
+            }
+        }
+    }
+}
+
+export component Toggle inherits Rectangle {
+    in property <string> text;
+    in property <string> note;
+    in-out property <bool> on;
+    function flip() { root.on = !root.on; }
+    min-height: max(38px, line.min-height);
+    accessible-role: switch;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-action-default => { root.flip(); }
+    line := HorizontalLayout {
+        spacing: Theme.space-large;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Words { text: root.text; }
+            Note { text: root.note; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 42px;
+                height: 24px;
+                border-radius: Theme.radius-row;
+                background: root.on ? Theme.accent : Theme.raise2;
+                animate background { duration: Theme.fade; }
+                Rectangle {
+                    x: root.on ? 21px : 3px;
+                    y: 3px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: Theme.radius-chip;
+                    background: root.on ? Theme.on : Theme.fg;
+                    animate x { duration: Theme.motion; easing: Theme.bouncy ? ease-out-back : ease-out-quint; }
+                }
+                Ring { shown: keys.has-focus; corner: Theme.radius-row; around-width: 42px; around-height: 24px; }
+            }
+        }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.flip(); }
+    }
+    keys := FocusScope {
+        width: 0;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.flip();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// Several lines of the user's own words.
+export component Notes inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <string> label;
+    min-height: 110px;
+    vertical-stretch: 1;
+    border-radius: Theme.radius-control;
+    background: Theme.raise;
+    border-width: input.has-focus ? Theme.border-thin : Theme.border-none;
+    border-color: Theme.accent;
+    flick := Flickable {
+        x: Theme.space-wider;
+        y: Theme.space-large;
+        width: parent.width - 2 * Theme.space-wider;
+        height: parent.height - 2 * Theme.space-large;
+        content-height: max(self.height, input.preferred-height);
+        input := TextInput {
+            width: flick.width;
+            height: flick.content-height;
+            single-line: false;
+            wrap: word-wrap;
+            color: Theme.fg;
+            font-family: Theme.font;
+            font-size: Theme.text-body;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.on;
+            accessible-label: root.label;
+            cursor-position-changed(at) => {
+                if (at.y + flick.content-y < 0) {
+                    flick.content-y = -at.y;
+                } else if (at.y + flick.content-y > flick.height - 2 * self.font-size) {
+                    flick.content-y = min(0px, flick.height - at.y - 2 * self.font-size);
+                }
+            }
+        }
+    }
+    if input.text == "": Words {
+        x: Theme.space-wider;
+        y: Theme.space-large;
+        width: root.width - 2 * self.x;
+        text: root.placeholder;
+        color: Theme.mute;
+        vertical-alignment: top;
+    }
+}

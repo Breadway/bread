@@ -3,26 +3,37 @@
 //!
 //! All behaviour that matters (what is built, what is sent, when sending is
 //! refused) lives in `breadbug::session`, which the CLI shares, so this file
-//! is only layout and wiring. Slow work (building a report runs helper
-//! commands; sending touches the network) runs off the UI thread.
+//! is only wiring. The layout is in `ui/`. Slow work (building a report runs
+//! helper commands; sending touches the network) runs off the UI thread.
 
 pub mod launch;
+pub mod look;
 pub mod preview;
-mod style;
 pub mod text;
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use bread_bug::consent::{self, CONSENT_TEXT};
 use bread_bug::report::{AppEntry, Prepared};
 use breadbug::session::{self, SendOutcome};
 use breadbug::Env;
-use gtk4::prelude::*;
-use gtk4::{
-    gio, glib, Application, ApplicationWindow, Box as GBox, Button, CheckButton, DropDown, Label,
-    ListBox, ListBoxRow, Orientation, ScrolledWindow, SelectionMode, Stack, TextView, WrapMode,
-};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
+
+slint::include_modules!();
+
+/// Asks where to save a report, given a suggested file name. May block.
+pub type PickPath = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
+/// The desktop's file chooser.
+pub fn system_picker() -> PickPath {
+    Arc::new(|name| {
+        rfd::FileDialog::new()
+            .set_title("Save the report")
+            .set_file_name(name)
+            .save_file()
+    })
+}
 
 struct State {
     env: Env,
@@ -30,9 +41,15 @@ struct State {
     app: Option<String>,
     live_pid: Option<u32>,
     prepared: Option<Prepared>,
+    /// Counts builds, so that one that was abandoned is ignored.
+    build: u64,
 }
 
-type Shared = Rc<RefCell<State>>;
+type Shared = Arc<Mutex<State>>;
+
+fn lock(state: &Shared) -> MutexGuard<'_, State> {
+    state.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -40,538 +57,354 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn page() -> GBox {
-    let b = GBox::new(Orientation::Vertical, 12);
-    b.set_margin_top(20);
-    b.set_margin_bottom(20);
-    b.set_margin_start(24);
-    b.set_margin_end(24);
-    b
+fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(items))
 }
 
-fn heading(s: &str) -> Label {
-    let l = Label::new(None);
-    l.set_markup(&format!(
-        "<span size='x-large' weight='bold'>{}</span>",
-        glib::markup_escape_text(s)
+fn enter_details(window: &Reporter, state: &Shared, app: &str) {
+    let mut st = lock(state);
+    st.app = Some(app.to_string());
+    st.live_pid = session::live_stack_pid(&st.env, app);
+    window.set_details_title(format!("What went wrong with {}?", text::app_name(app)).into());
+    window.set_kind(text::index_of_type(session::default_type(&st.env, app)));
+    window.set_notes(SharedString::new());
+    window.set_live(false);
+    window.set_live_available(st.live_pid.is_some());
+    window.set_page("details".into());
+}
+
+/// Empty the preview, so that nothing from an earlier build can be read,
+/// saved or sent.
+fn clear_preview(window: &Reporter, state: &mut State) {
+    preview::rebuild_started(&mut state.prepared);
+    window.set_can_save(false);
+    window.set_can_send(false);
+    window.set_full_report(false);
+    window.set_summary(SharedString::new());
+    window.set_status(SharedString::new());
+    window.set_redactions(SharedString::new());
+    window.set_own_notes(SharedString::new());
+    window.set_system(SharedString::new());
+    window.set_sha(SharedString::new());
+    window.set_metrics(model(Vec::new()));
+    window.set_report(model(Vec::new()));
+}
+
+fn show_report(window: &Reporter, prepared: &Prepared) {
+    let report = &prepared.report;
+    let name = text::app_name(&report.app.id);
+    window.set_summary(
+        format!(
+            "{name} · {} report · {:.1} KiB",
+            report.report_type.as_str(),
+            prepared.bytes.len() as f64 / 1024.0,
+        )
+        .into(),
+    );
+    let metric = |value: usize, title: &str| Metric {
+        value: i32::try_from(value).unwrap_or(i32::MAX),
+        title: title.into(),
+    };
+    window.set_metrics(model(vec![
+        metric(report.logs.len() + report.daemon_logs.len(), "Log lines"),
+        metric(report.markers.len(), "Crash records"),
+        metric(report.events.len(), "Events"),
+        metric(report.journal.len(), "Journal lines"),
+    ]));
+    window.set_redactions(
+        format!(
+            "{} Nothing has been sent.",
+            text::redaction_summary(&report.redactions)
+        )
+        .into(),
+    );
+    window.set_own_notes(report.notes.clone().unwrap_or_default().into());
+    window.set_system(
+        format!(
+            "App: {name} {}\nSystem: {} · {}\nKernel: {}\nAlso includes installed app versions, runtime status and any stack trace you agreed to.",
+            report.app.version.as_deref().unwrap_or("(version unknown)"),
+            report.system.os_id.as_deref().unwrap_or("unknown"),
+            report.system.arch,
+            report.system.kernel.as_deref().unwrap_or("unknown"),
+        )
+        .into(),
+    );
+    let exact = String::from_utf8_lossy(&prepared.bytes);
+    window.set_report(model(
+        preview::chunks(&exact)
+            .into_iter()
+            .map(SharedString::from)
+            .collect(),
     ));
-    l.set_xalign(0.0);
-    l
+    window.set_sha(prepared.sha256.as_str().into());
 }
 
-fn para(s: &str) -> Label {
-    let l = Label::new(Some(s));
-    l.set_wrap(true);
-    l.set_xalign(0.0);
-    l.set_max_width_chars(90);
-    l.set_selectable(false);
-    l
+fn finish_build(window: &Reporter, state: &Shared, build: u64, built: Result<Prepared, String>) {
+    let mut st = lock(state);
+    if st.build != build {
+        return;
+    }
+    window.set_preparing(false);
+    match built {
+        Ok(prepared) => {
+            let enabled = session::upload_enabled(&st.env).unwrap_or(false);
+            show_report(window, &prepared);
+            window.set_status(if enabled {
+                "Send uploads exactly this report. You will get a receipt you can use to delete it."
+                    .into()
+            } else {
+                text::SENDING_OFF_HINT.into()
+            });
+            let ready = preview::settle(&mut st.prepared, Ok::<_, String>(prepared));
+            let (save, send) = preview::actions(ready, enabled);
+            window.set_can_save(save);
+            window.set_can_send(send);
+        }
+        Err(e) => {
+            preview::settle(&mut st.prepared, Err::<Prepared, _>(()));
+            window.set_summary("The report could not be prepared. Go back to try again.".into());
+            window.set_status(format!("Could not build the report: {e}").into());
+        }
+    }
+    window.set_page("preview".into());
 }
 
-fn buttons() -> GBox {
-    let b = GBox::new(Orientation::Horizontal, 8);
-    b.set_halign(gtk4::Align::End);
-    b.set_margin_top(8);
-    b
+fn done(window: &Reporter, title: &str, body: String) {
+    window.set_done_title(title.into());
+    window.set_done_body(body.into());
+    window.set_page("done".into());
 }
 
-/// Apply the `(save, send)` decision from `preview::actions` to the buttons.
-fn set_actions(save: &Button, send: &Button, save_on: bool, send_on: bool) {
-    save.set_sensitive(save_on);
-    send.set_sensitive(send_on);
+fn sent(res: Result<SendOutcome, String>) -> (&'static str, String) {
+    match res {
+        Ok(SendOutcome::Sent { receipt, deletable }) => (
+            "Sent, thank you",
+            format!(
+                "Your receipt: {receipt}\n{}",
+                if deletable {
+                    "You can delete the report later from Settings, Privacy & security, Bug reports, or with `breadbug delete`."
+                } else {
+                    "This report was already on the server."
+                }
+            ),
+        ),
+        Ok(SendOutcome::Queued { why }) => (
+            "Saved to send later",
+            format!("The server could not be reached ({why}). The report is queued and will be retried. You can see or drop it in Settings."),
+        ),
+        Ok(SendOutcome::QueueFull { why }) => (
+            "Not sent",
+            format!("The server could not be reached ({why}) and the queue is full. Run the reporter again and save the report to a file instead."),
+        ),
+        Ok(SendOutcome::Rejected { why }) => (
+            "The server refused the report",
+            format!("{why}. Nothing more will be tried. Run the reporter again to save it to a file."),
+        ),
+        Ok(SendOutcome::Disabled) => ("Sending is turned off", text::SENDING_OFF_HINT.to_string()),
+        Err(e) => ("Could not send", e),
+    }
 }
 
-fn mono_view(content: &str) -> ScrolledWindow {
-    let tv = TextView::new();
-    tv.set_editable(false);
-    tv.set_cursor_visible(false);
-    tv.set_monospace(true);
-    tv.set_wrap_mode(WrapMode::None);
-    tv.buffer().set_text(content);
-    let sw = ScrolledWindow::new();
-    sw.set_child(Some(&tv));
-    sw.set_vexpand(true);
-    sw.set_min_content_height(220);
-    sw
+/// Run `work` on its own thread and hand its result to the window.
+fn in_background<T: Send + 'static>(
+    window: Weak<Reporter>,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&Reporter, T) + Send + 'static,
+) {
+    std::thread::spawn(move || {
+        // A panic must still answer, or the button would stay busy.
+        let result = work();
+        let _ = window.upgrade_in_event_loop(move |w| then(&w, result));
+    });
 }
 
-/// The widgets a front-end test or screenshot tool needs to drive the window
-/// the way a user would.
-pub struct Ui {
-    pub window: ApplicationWindow,
-    pub stack: Stack,
-    pub list: ListBox,
-    pub next: Button,
-    pub type_dropdown: DropDown,
-    pub notes: TextView,
-    pub preview: Button,
-    pub save: Button,
-    pub send: Button,
-    pub status_line: Label,
-    pub summary: Label,
-    pub done_title: Label,
-    pub done_body: Label,
-    pub consent_continue: Button,
+fn guarded<T>(work: impl FnOnce() -> Result<T, String>, failed: &str) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(failed.to_string()))
 }
 
-/// Build and show the window.
-pub fn build_window(app: &Application, env: Env, preselect: Option<String>) -> Ui {
-    bread_theme::gtk::apply_shared();
-    style::apply_global();
+fn close(window: &Weak<Reporter>) {
+    if let Some(window) = window.upgrade() {
+        let _ = window.hide();
+    }
+}
 
+/// Make the window, filled in and wired up. It is not shown yet.
+pub fn build_window(
+    env: Env,
+    preselect: Option<String>,
+    pick_path: PickPath,
+) -> Result<Reporter, slint::PlatformError> {
+    let window = Reporter::new()?;
     let apps = session::apps(&env);
     let first_run = !consent::seen(&env.state_dir);
-    let state: Shared = Rc::new(RefCell::new(State {
+    let preselected = preselect.filter(|p| apps.iter().any(|e| &e.app == p));
+
+    let now = now_ms();
+    window.set_apps(model(
+        apps.iter()
+            .map(|e| App {
+                name: text::app_name(&e.app).into(),
+                icon: text::app_icon(&e.app).into(),
+                problem: text::app_problem(e, now).into(),
+                version: e.version.as_deref().unwrap_or("Version unknown").into(),
+            })
+            .collect(),
+    ));
+    window.set_consent_text(CONSENT_TEXT.into());
+    window.set_kinds(model(text::TYPE_LABELS.iter().map(|&s| s.into()).collect()));
+
+    let state: Shared = Arc::new(Mutex::new(State {
         env,
         apps,
         app: None,
         live_pid: None,
         prepared: None,
+        build: 0,
     }));
 
-    let window = ApplicationWindow::builder()
-        .application(app)
-        .title("Report a problem")
-        .default_width(780)
-        .default_height(660)
-        .build();
-    window.add_css_class("breadbug");
-    bread_theme::gtk::bind_window_auto_with_app_css(&window, |_| style::CSS.to_string());
+    let weak = window.as_weak();
+    window.on_quit(move || close(&weak));
 
-    let stack = Stack::new();
-    stack.set_vexpand(true);
-
-    // ------------------------------------------------------------ consent
-    let consent_page = page();
-    consent_page.append(&heading("Before you start"));
-    consent_page.append(&para(CONSENT_TEXT));
-    let (c_quit, c_go) = (Button::with_label("Quit"), Button::with_label("Continue"));
-    c_go.add_css_class("suggested-action");
-    let cb = buttons();
-    cb.append(&c_quit);
-    cb.append(&c_go);
-    consent_page.append(&cb);
-    stack.add_named(&consent_page, Some("consent"));
-
-    // --------------------------------------------------------------- pick
-    let pick_page = page();
-    pick_page.append(&heading("Which app has the problem?"));
-    let list = ListBox::new();
-    list.set_selection_mode(SelectionMode::Single);
-    list.add_css_class("boxed-list");
-    {
-        let st = state.borrow();
-        let now = now_ms();
-        for e in &st.apps {
-            let row = ListBoxRow::new();
-            let l = Label::new(Some(&text::app_line(e, now)));
-            l.set_xalign(0.0);
-            l.set_margin_top(8);
-            l.set_margin_bottom(8);
-            l.set_margin_start(12);
-            row.set_child(Some(&l));
-            list.append(&row);
+    let (weak, shared, after) = (window.as_weak(), state.clone(), preselected.clone());
+    window.on_accept_consent(move || {
+        let Some(window) = weak.upgrade() else { return };
+        consent::mark_seen(&lock(&shared).env.state_dir);
+        match &after {
+            Some(app) => enter_details(&window, &shared, app),
+            None => window.set_page("pick".into()),
         }
-    }
-    let list_scroll = ScrolledWindow::new();
-    list_scroll.set_child(Some(&list));
-    list_scroll.set_vexpand(true);
-    pick_page.append(&list_scroll);
-    let empty_hint = para("No bread apps were found to report on.");
-    empty_hint.set_visible(state.borrow().apps.is_empty());
-    pick_page.append(&empty_hint);
-    let (p_cancel, p_next) = (Button::with_label("Cancel"), Button::with_label("Next"));
-    p_next.add_css_class("suggested-action");
-    p_next.set_sensitive(false);
-    let pb = buttons();
-    pb.append(&p_cancel);
-    pb.append(&p_next);
-    pick_page.append(&pb);
-    stack.add_named(&pick_page, Some("pick"));
+    });
 
-    // ------------------------------------------------------------ details
-    let details_page = page();
-    let details_title = heading("");
-    details_page.append(&details_title);
-    details_page.append(&para("What happened?"));
-    let type_dd = DropDown::from_strings(&text::TYPE_LABELS);
-    details_page.append(&type_dd);
-    details_page.append(&para(
-        "Anything you want to add, in your own words (optional). Please do not paste passwords or private text: it is scrubbed like everything else, but you are the best judge.",
-    ));
-    let notes = TextView::new();
-    notes.set_wrap_mode(WrapMode::WordChar);
-    notes.set_top_margin(6);
-    notes.set_bottom_margin(6);
-    notes.set_left_margin(8);
-    notes.set_right_margin(8);
-    let notes_scroll = ScrolledWindow::new();
-    notes_scroll.set_child(Some(&notes));
-    notes_scroll.set_vexpand(true);
-    notes_scroll.set_min_content_height(120);
-    details_page.append(&notes_scroll);
-    let live_check = CheckButton::with_label(
-        "Include a stack trace of the frozen app (function names and offsets only, no memory)",
-    );
-    live_check.set_visible(false);
-    details_page.append(&live_check);
-    let (d_back, d_preview) = (
-        Button::with_label("Back"),
-        Button::with_label("Preview report"),
-    );
-    d_preview.add_css_class("suggested-action");
-    let db = buttons();
-    db.append(&d_back);
-    db.append(&d_preview);
-    details_page.append(&db);
-    stack.add_named(&details_page, Some("details"));
-
-    // ------------------------------------------------------------ preview
-    let preview_page = page();
-    preview_page.append(&heading("This is exactly what would be reported"));
-    let summary = para("");
-    preview_page.append(&summary);
-    let preview_holder = GBox::new(Orientation::Vertical, 0);
-    preview_holder.set_vexpand(true);
-    preview_page.append(&preview_holder);
-    let status_line = para("");
-    preview_page.append(&status_line);
-    let (v_back, v_save, v_send, v_cancel) = (
-        Button::with_label("Back"),
-        Button::with_label("Save to a file…"),
-        Button::with_label("Send"),
-        Button::with_label("Cancel"),
-    );
-    v_send.add_css_class("suggested-action");
-    let vb = buttons();
-    vb.append(&v_back);
-    vb.append(&v_cancel);
-    vb.append(&v_save);
-    vb.append(&v_send);
-    preview_page.append(&vb);
-    stack.add_named(&preview_page, Some("preview"));
-
-    // --------------------------------------------------------------- done
-    let done_page = page();
-    let done_title = heading("");
-    let done_body = para("");
-    done_page.append(&done_title);
-    done_page.append(&done_body);
-    let d_close = Button::with_label("Close");
-    d_close.set_halign(gtk4::Align::End);
-    done_page.append(&d_close);
-    stack.add_named(&done_page, Some("done"));
-
-    window.set_child(Some(&stack));
-
-    // ------------------------------------------------------------ wiring
-    {
-        let w = window.clone();
-        c_quit.connect_clicked(move |_| w.close());
-    }
-    {
-        let w = window.clone();
-        p_cancel.connect_clicked(move |_| w.close());
-        let w = window.clone();
-        v_cancel.connect_clicked(move |_| w.close());
-        let w = window.clone();
-        d_close.connect_clicked(move |_| w.close());
-    }
-
-    let select_index = {
-        let (state, p_next) = (state.clone(), p_next.clone());
-        move |row: Option<&ListBoxRow>| {
-            let idx = row.map(|r| r.index());
-            let mut st = state.borrow_mut();
-            st.app = idx
-                .and_then(|i| usize::try_from(i).ok())
-                .and_then(|i| st.apps.get(i))
-                .map(|e| e.app.clone());
-            p_next.set_sensitive(st.app.is_some());
+    let (weak, shared) = (window.as_weak(), state.clone());
+    window.on_next(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let app = usize::try_from(window.get_selected())
+            .ok()
+            .and_then(|i| lock(&shared).apps.get(i).map(|e| e.app.clone()));
+        if let Some(app) = app {
+            enter_details(&window, &shared, &app);
         }
-    };
-    {
-        let select_index = select_index.clone();
-        list.connect_row_selected(move |_, row| select_index(row));
-    }
+    });
 
-    let enter_details: Rc<dyn Fn(&str)> = {
-        let (state, stack) = (state.clone(), stack.clone());
-        let (title, dd, notes, live) = (
-            details_title.clone(),
-            type_dd.clone(),
-            notes.clone(),
-            live_check.clone(),
-        );
-        Rc::new(move |app: &str| {
-            let mut st = state.borrow_mut();
-            st.app = Some(app.to_string());
-            st.live_pid = session::live_stack_pid(&st.env, app);
-            title.set_markup(&format!(
-                "<span size='x-large' weight='bold'>{}</span>",
-                glib::markup_escape_text(&format!("Report a problem with {app}"))
-            ));
-            dd.set_selected(text::index_of_type(session::default_type(&st.env, app)));
-            notes.buffer().set_text("");
-            live.set_active(false);
-            live.set_visible(st.live_pid.is_some());
-            stack.set_visible_child_name("details");
-        })
-    };
-    {
-        let (state, enter) = (state.clone(), enter_details.clone());
-        p_next.connect_clicked(move |_| {
-            let app = state.borrow().app.clone();
-            if let Some(app) = app {
-                enter(&app);
+    let (weak, shared) = (window.as_weak(), state.clone());
+    window.on_back(move || {
+        let Some(window) = weak.upgrade() else { return };
+        match window.get_page().as_str() {
+            "details" => {
+                lock(&shared).build += 1;
+                window.set_preparing(false);
+                window.set_page("pick".into());
             }
-        });
-    }
-    {
-        let st = stack.clone();
-        d_back.connect_clicked(move |_| st.set_visible_child_name("pick"));
-        let st = stack.clone();
-        v_back.connect_clicked(move |_| st.set_visible_child_name("details"));
-    }
+            "preview" => window.set_page("details".into()),
+            _ => {}
+        }
+    });
 
-    // Build the preview off the UI thread.
-    {
-        let (state, stack) = (state.clone(), stack.clone());
-        let (dd, notes, live) = (type_dd.clone(), notes.clone(), live_check.clone());
-        let (summary, holder, status_line, send_btn, save_btn, preview_btn) = (
-            summary.clone(),
-            preview_holder.clone(),
-            status_line.clone(),
-            v_send.clone(),
-            v_save.clone(),
-            d_preview.clone(),
+    let (weak, shared) = (window.as_weak(), state.clone());
+    window.on_preview(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let mut st = lock(&shared);
+        let Some(app) = st.app.clone() else { return };
+        clear_preview(&window, &mut st);
+        st.build += 1;
+        let build = st.build;
+        let env = st.env.clone();
+        let kind = text::type_from_index(window.get_kind());
+        let notes = window.get_notes().to_string();
+        let live_pid = st.live_pid.filter(|_| window.get_live());
+        drop(st);
+        window.set_preparing(true);
+        let shared = shared.clone();
+        in_background(
+            weak.clone(),
+            move || {
+                guarded(
+                    || {
+                        session::build_report(&env, &app, kind, Some(notes), live_pid)
+                            .map_err(|e| format!("{e:#}"))
+                    },
+                    "building the report failed unexpectedly",
+                )
+            },
+            move |window, built| finish_build(window, &shared, build, built),
         );
-        d_preview.connect_clicked(move |_| {
-            let (env, app, pid) = {
-                let st = state.borrow();
-                (st.env.clone(), st.app.clone(), st.live_pid)
-            };
-            let Some(app) = app else { return };
-            let rtype = text::type_from_index(dd.selected());
-            let buf = notes.buffer();
-            let note_text = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
-            let live_pid = if live.is_active() { pid } else { None };
-            // The previous report must not stay saveable or sendable while
-            // the new one is built, or if that build fails.
-            preview::rebuild_started(&mut state.borrow_mut().prepared);
-            set_actions(&save_btn, &send_btn, false, false);
-            while let Some(c) = holder.first_child() {
-                holder.remove(&c);
-            }
-            summary.set_text("");
-            preview_btn.set_sensitive(false);
-            preview_btn.set_label("Preparing…");
-            let (state, stack, summary, holder, status_line, send_btn, save_btn, preview_btn) = (
-                state.clone(),
-                stack.clone(),
-                summary.clone(),
-                holder.clone(),
-                status_line.clone(),
-                send_btn.clone(),
-                save_btn.clone(),
-                preview_btn.clone(),
-            );
-            glib::spawn_future_local(async move {
-                let env2 = env.clone();
-                let built = gio::spawn_blocking(move || {
-                    session::build_report(&env2, &app, rtype, Some(note_text), live_pid)
-                        .map_err(|e| format!("{e:#}"))
-                })
-                .await;
-                preview_btn.set_sensitive(true);
-                preview_btn.set_label("Preview report");
-                match built {
-                    Ok(Ok(prepared)) => {
-                        let r = &prepared.report;
-                        summary.set_text(&format!(
-                            "{} report for {}. {:.1} KiB, sha256 {}. {} log lines, {} markers, {} events, {} journal lines.\n{} Nothing has been sent.",
-                            r.report_type.as_str(),
-                            r.app.id,
-                            prepared.bytes.len() as f64 / 1024.0,
-                            &prepared.sha256[..16],
-                            r.logs.len(),
-                            r.markers.len(),
-                            r.events.len(),
-                            r.journal.len(),
-                            text::redaction_summary(&r.redactions),
-                        ));
-                        while let Some(c) = holder.first_child() {
-                            holder.remove(&c);
-                        }
-                        holder.append(&mono_view(&String::from_utf8_lossy(&prepared.bytes)));
-                        let enabled = session::upload_enabled(&env).unwrap_or(false);
-                        let (save, send) = preview::actions(true, enabled);
-                        set_actions(&save_btn, &send_btn, save, send);
-                        status_line.set_text(if enabled {
-                            "Send uploads exactly this report. You will get a receipt you can use to delete it."
-                        } else {
-                            text::SENDING_OFF_HINT
-                        });
-                        preview::settle(&mut state.borrow_mut().prepared, Ok::<_, String>(prepared));
-                        stack.set_visible_child_name("preview");
-                    }
-                    Ok(Err(e)) => {
-                        preview::settle(&mut state.borrow_mut().prepared, Err::<Prepared, _>(()));
-                        set_actions(&save_btn, &send_btn, false, false);
-                        summary.set_text("The report could not be prepared. Go back to try again.");
-                        status_line.set_text(&format!("Could not build the report: {e}"));
-                        stack.set_visible_child_name("preview");
-                    }
-                    Err(_) => {
-                        preview::settle(&mut state.borrow_mut().prepared, Err::<Prepared, _>(()));
-                        set_actions(&save_btn, &send_btn, false, false);
-                        summary.set_text("The report could not be prepared. Go back to try again.");
-                        status_line.set_text("Building the report failed unexpectedly.");
-                        stack.set_visible_child_name("preview");
-                    }
-                }
-            });
-        });
-    }
+    });
 
-    // Save to a file.
-    {
-        let (state, window, stack) = (state.clone(), window.clone(), stack.clone());
-        let (done_title, done_body) = (done_title.clone(), done_body.clone());
-        v_save.connect_clicked(move |_| {
-            let Some(p) = state.borrow().prepared.clone() else {
-                return;
-            };
-            let dialog = gtk4::FileDialog::builder()
-                .title("Save the report")
-                .initial_name(format!(
+    let (weak, shared) = (window.as_weak(), state.clone());
+    window.on_save(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let (env, prepared) = {
+            let st = lock(&shared);
+            (st.env.clone(), st.prepared.clone())
+        };
+        let Some(p) = prepared else { return };
+        window.set_saving(true);
+        let pick = pick_path.clone();
+        in_background(
+            weak.clone(),
+            move || {
+                let name = format!(
                     "breadbug-{}-{}.json",
                     p.report.app.id, p.report.created_unix
-                ))
-                .build();
-            let (state, stack, done_title, done_body) = (
-                state.clone(),
-                stack.clone(),
-                done_title.clone(),
-                done_body.clone(),
-            );
-            dialog.save(Some(&window), gio::Cancellable::NONE, move |res| {
-                let Ok(file) = res else { return };
-                let Some(path) = file.path() else { return };
-                let env = state.borrow().env.clone();
-                match session::save(&env, &p, &path) {
-                    Ok(()) => {
-                        done_title.set_markup("<span size='x-large' weight='bold'>Saved</span>");
-                        done_body.set_text(&format!(
+                );
+                let path = pick(&name)?;
+                let saved = session::save(&env, &p, &path).map_err(|e| format!("{e:#}"));
+                Some(saved.map(|()| path))
+            },
+            |window, saved| {
+                window.set_saving(false);
+                match saved {
+                    Some(Ok(path)) => done(
+                        window,
+                        "Saved",
+                        format!(
                             "The report was saved to {}.\nNothing was sent.",
                             path.display()
-                        ));
-                    }
-                    Err(e) => {
-                        done_title
-                            .set_markup("<span size='x-large' weight='bold'>Could not save</span>");
-                        done_body.set_text(&format!("{e:#}"));
-                    }
-                }
-                stack.set_visible_child_name("done");
-            });
-        });
-    }
-
-    // Send.
-    {
-        let (state, stack) = (state.clone(), stack.clone());
-        let (done_title, done_body, btn) = (done_title.clone(), done_body.clone(), v_send.clone());
-        v_send.connect_clicked(move |_| {
-            let (env, prepared) = {
-                let st = state.borrow();
-                (st.env.clone(), st.prepared.clone())
-            };
-            let Some(p) = prepared else { return };
-            btn.set_sensitive(false);
-            btn.set_label("Sending…");
-            let (stack, done_title, done_body, btn) =
-                (stack.clone(), done_title.clone(), done_body.clone(), btn.clone());
-            glib::spawn_future_local(async move {
-                let res = gio::spawn_blocking(move || session::send(&env, &p).map_err(|e| format!("{e:#}"))).await;
-                btn.set_label("Send");
-                btn.set_sensitive(true);
-                let (title, body) = match res {
-                    Ok(Ok(SendOutcome::Sent { receipt, deletable })) => (
-                        "Sent. Thank you.",
-                        format!(
-                            "Your receipt: {receipt}\n{}",
-                            if deletable {
-                                "You can delete the report later from Settings, Privacy & security, Bug reports, or with `breadbug delete`."
-                            } else {
-                                "This report was already on the server."
-                            }
                         ),
                     ),
-                    Ok(Ok(SendOutcome::Queued { why })) => (
-                        "Saved to send later",
-                        format!("The server could not be reached ({why}). The report is queued and will be retried; you can see or drop it in Settings."),
-                    ),
-                    Ok(Ok(SendOutcome::QueueFull { why })) => (
-                        "Not sent",
-                        format!("The server could not be reached ({why}) and the queue is full. Go back and save the report to a file instead."),
-                    ),
-                    Ok(Ok(SendOutcome::Rejected { why })) => (
-                        "The server refused the report",
-                        format!("{why}. Nothing more will be tried; you can go back and save it to a file."),
-                    ),
-                    Ok(Ok(SendOutcome::Disabled)) => ("Sending is turned off", text::SENDING_OFF_HINT.to_string()),
-                    Ok(Err(e)) => ("Could not send", e),
-                    Err(_) => ("Could not send", "Sending failed unexpectedly.".to_string()),
-                };
-                done_title.set_markup(&format!(
-                    "<span size='x-large' weight='bold'>{}</span>",
-                    glib::markup_escape_text(title)
-                ));
-                done_body.set_text(&body);
-                stack.set_visible_child_name("done");
-            });
-        });
-    }
+                    Some(Err(e)) => done(window, "Could not save", e),
+                    // The chooser was closed.
+                    None => {}
+                }
+            },
+        );
+    });
 
-    // Initial page. An app named on the command line skips the picker, and
-    // still waits behind the one-time notice on a first run.
-    let preselected = preselect.filter(|p| state.borrow().apps.iter().any(|e| &e.app == p));
-    {
-        let (state, stack, enter) = (state.clone(), stack.clone(), enter_details.clone());
-        let after_consent = preselected.clone();
-        c_go.connect_clicked(move |_| {
-            consent::mark_seen(&state.borrow().env.state_dir);
-            match &after_consent {
-                Some(app) => enter(app),
-                None => stack.set_visible_child_name("pick"),
-            }
-        });
-    }
+    let (weak, shared) = (window.as_weak(), state.clone());
+    window.on_send(move || {
+        let Some(window) = weak.upgrade() else { return };
+        let (env, prepared) = {
+            let st = lock(&shared);
+            (st.env.clone(), st.prepared.clone())
+        };
+        let Some(p) = prepared else { return };
+        window.set_sending(true);
+        in_background(
+            weak.clone(),
+            move || {
+                guarded(
+                    || session::send(&env, &p).map_err(|e| format!("{e:#}")),
+                    "Sending failed unexpectedly.",
+                )
+            },
+            |window, res| {
+                window.set_sending(false);
+                let (title, body) = sent(res);
+                done(window, title, body);
+            },
+        );
+    });
+
+    // An app named on the command line skips the picker, and still waits
+    // behind the one-time notice on a first run.
     if first_run {
-        stack.set_visible_child_name("consent");
+        window.set_page("consent".into());
     } else if let Some(app) = &preselected {
-        enter_details(app);
+        enter_details(&window, &state, app);
     } else {
-        stack.set_visible_child_name("pick");
+        window.set_page("pick".into());
     }
 
-    window.present();
-
-    Ui {
-        window,
-        stack,
-        list,
-        next: p_next,
-        type_dropdown: type_dd,
-        notes,
-        preview: d_preview,
-        save: v_save,
-        send: v_send,
-        status_line,
-        summary,
-        done_title,
-        done_body,
-        consent_continue: c_go,
-    }
+    Ok(window)
 }

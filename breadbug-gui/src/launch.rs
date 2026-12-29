@@ -35,7 +35,7 @@ impl Args {
     }
 }
 
-/// Whether the environment advertises a display GTK can open. An empty value
+/// Whether the environment advertises a display to open. An empty value
 /// counts as absent (`WAYLAND_DISPLAY=""` is a common inherited placeholder).
 pub fn display_available() -> bool {
     ["WAYLAND_DISPLAY", "DISPLAY"]

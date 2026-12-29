@@ -170,7 +170,7 @@ preview exists so users can inspect the exact payload.
 
 ## Windowed front end
 
-`breadbug-gui [--app ID]` is the GTK4 front end over the same
+`breadbug-gui [--app ID]` is a Slint window over the same
 `breadbug::session` code and the same report bytes as the terminal client. It
 shows the first-run notice, app picker, details, the exact report and the
 done/receipt page.
@@ -181,10 +181,16 @@ actions. It runs `breadbug-gui` when `WAYLAND_DISPLAY` or `DISPLAY` is set and
 `breadbug-gui` makes the same check itself, so running it from a text console
 hands off to `breadbug` instead of failing to open a display.
 
-The checkout can render every page without a desktop:
-`breadbug-gui/dev/walkthrough.sh OUT_DIR` starts an isolated Broadway display,
-drives the real window through all pages, and fails if any PNG is missing or
-too small to contain a page. It never touches the live session.
+The window follows the Bread UI Standard. It takes its colours, sizes, fonts and
+motion from Knead and follows changes while open. Without Knead it uses the
+wallpaper palette, and without that Knead's defaults. Everything works from the
+keyboard: arrows move in lists, Space presses, Enter continues and Escape steps
+back. Saving uses the desktop's file chooser, so it needs an XDG desktop portal
+or `zenity`.
+
+`KNEAD_REPO=PATH breadbug-gui/dev/walkthrough.sh OUT_DIR` drives the real window
+with key events in a hidden Knead, checks saving, queueing and a failed rebuild,
+and writes a picture of each page. It never touches the live session.
 
 ## Consent copy (intended user-facing copy)
 

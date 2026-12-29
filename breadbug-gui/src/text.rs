@@ -15,23 +15,40 @@ pub fn ago(now_ms: u64, then_ms: u64) -> String {
     }
 }
 
-/// One line for the app list: `clip 0.3.1  crashed 5 minutes ago`.
-pub fn app_line(e: &AppEntry, now_ms: u64) -> String {
-    let version = e
-        .version
-        .as_deref()
-        .map_or(String::new(), |v| format!(" {v}"));
-    let problem = match e.last_problem {
-        Some((MarkerKind::Freeze, t)) => format!("  froze {}", ago(now_ms, t)),
-        Some((_, t)) => format!("  crashed {}", ago(now_ms, t)),
-        None => String::new(),
-    };
-    format!("{}{version}{problem}", e.app)
-}
-
 pub const TYPE_LABELS: [&str; 3] = ["It crashed", "It froze", "It is behaving wrongly"];
 
-pub fn type_from_index(i: u32) -> ReportType {
+pub fn app_name(id: &str) -> String {
+    match id {
+        "bakery" => "bakery".into(),
+        "daemon" => "breadd".into(),
+        "crumbs" => "breadcrumbs".into(),
+        id if id.starts_with("bread") => id.into(),
+        id => format!("bread{id}"),
+    }
+}
+
+/// The name of the drawing that stands for an app.
+pub fn app_icon(id: &str) -> &'static str {
+    match id {
+        "clip" | "pad" | "man" => "note",
+        "search" => "search",
+        "lock" => "lock",
+        "shot" | "cast" => "cam",
+        "crumbs" => "wifi",
+        "paper" | "bar" | "mon" => "screen",
+        _ => "box",
+    }
+}
+
+pub fn app_problem(e: &AppEntry, now_ms: u64) -> String {
+    match e.last_problem {
+        Some((MarkerKind::Freeze, t)) => format!("Froze {}", ago(now_ms, t)),
+        Some((_, t)) => format!("Crashed {}", ago(now_ms, t)),
+        None => "No recent crash or freeze recorded".into(),
+    }
+}
+
+pub fn type_from_index(i: i32) -> ReportType {
     match i {
         0 => ReportType::Crash,
         1 => ReportType::Freeze,
@@ -39,7 +56,7 @@ pub fn type_from_index(i: u32) -> ReportType {
     }
 }
 
-pub fn index_of_type(t: ReportType) -> u32 {
+pub fn index_of_type(t: ReportType) -> i32 {
     match t {
         ReportType::Crash => 0,
         ReportType::Freeze => 1,
@@ -79,27 +96,20 @@ mod tests {
     }
 
     #[test]
-    fn app_lines() {
+    fn app_wording() {
         let e = AppEntry {
             app: "clip".into(),
-            version: Some("0.3.1".into()),
+            version: None,
             last_problem: Some((MarkerKind::Panic, 1_000_000)),
         };
-        assert_eq!(
-            app_line(&e, 1_000_000 + 120_000),
-            "clip 0.3.1  crashed 2 minutes ago"
-        );
+        assert_eq!(app_name(&e.app), "breadclip");
+        assert_eq!(app_name("daemon"), "breadd");
+        assert_eq!(app_problem(&e, 1_120_000), "Crashed 2 minutes ago");
         let f = AppEntry {
             last_problem: Some((MarkerKind::Freeze, 1_000_000)),
-            ..e.clone()
-        };
-        assert!(app_line(&f, 1_000_000).contains("froze just now"));
-        let n = AppEntry {
-            last_problem: None,
-            version: None,
             ..e
         };
-        assert_eq!(app_line(&n, 5), "clip");
+        assert_eq!(app_problem(&f, 1_000_000), "Froze just now");
     }
 
     #[test]

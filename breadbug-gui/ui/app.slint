@@ -1,0 +1,414 @@
+import { ListView, Palette } from "std-widgets.slint";
+import { Button, Card, Choices, Glyph, Label, Note, Notes, Notice, Ring, Scroller, Selectable, Title, Toggle, Words } from "parts.slint";
+import { Theme } from "theme.slint";
+
+export { Theme }
+
+export struct App {
+    name: string,
+    icon: string,
+    problem: string,
+    version: string,
+}
+
+export struct Metric {
+    value: int,
+    title: string,
+}
+
+component Page inherits Rectangle {
+    VerticalLayout {
+        width: min(root.width, Theme.page-width);
+        x: (root.width - self.width) / 2;
+        padding: Theme.space-section;
+        spacing: Theme.space-wider;
+        @children
+    }
+}
+
+component Footer inherits HorizontalLayout {
+    spacing: Theme.space-base;
+    height: Theme.size-button;
+}
+
+component Gap inherits Rectangle {
+    horizontal-stretch: 1;
+}
+
+// The list of apps. Arrows move, Enter or a click opens.
+component Apps inherits Rectangle {
+    in property <[App]> apps;
+    in-out property <int> selected;
+    callback open;
+    property <length> item-height: max(Theme.size-row, Theme.text-body + Theme.text-note + 24px);
+    property <length> step: item-height + Theme.space-tight;
+    public function take-focus() { keys.focus(); }
+    function choose(index: int) {
+        root.selected = clamp(index, 0, root.apps.length - 1);
+        flick.content-y = clamp(flick.content-y, -root.selected * root.step, min(0px, flick.height - root.selected * root.step - root.item-height));
+    }
+    vertical-stretch: 1;
+    min-height: item-height;
+    accessible-role: list;
+    accessible-label: "Installed apps";
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.DownArrow) { root.choose(root.selected + 1); return accept; }
+            if (event.text == Key.UpArrow) { root.choose(root.selected < 0 ? 0 : root.selected - 1); return accept; }
+            if (event.text == Key.Home) { root.choose(0); return accept; }
+            if (event.text == Key.End) { root.choose(root.apps.length - 1); return accept; }
+            if ((event.text == Key.Return || event.text == " ") && root.selected >= 0) {
+                root.open();
+                return accept;
+            }
+            return reject;
+        }
+        flick := Flickable {
+            content-width: self.width;
+            content-height: max(self.height, root.apps.length * root.step);
+            for app[index] in root.apps: Rectangle {
+                y: index * root.step;
+                width: flick.width;
+                height: root.item-height;
+                border-radius: Theme.radius-row;
+                background: root.selected == index ? Theme.raise2 : press.has-hover ? Theme.raise : transparent;
+                border-width: keys.has-focus && root.selected == index ? Theme.border-thin : Theme.border-none;
+                border-color: Theme.line-hover;
+                accessible-role: list-item;
+                accessible-label: app.name + ", " + app.problem;
+                accessible-item-selectable: true;
+                accessible-item-selected: root.selected == index;
+                accessible-item-index: index;
+                accessible-action-default => { root.selected = index; root.open(); }
+                HorizontalLayout {
+                    padding-left: Theme.space-large;
+                    padding-right: Theme.space-large;
+                    spacing: Theme.space-wider;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            width: 24px;
+                            height: 24px;
+                            Glyph { name: app.icon; }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Words { text: app.name; wrap: no-wrap; overflow: elide; }
+                        Note { text: app.problem; wrap: no-wrap; overflow: elide; }
+                    }
+                    Note { text: app.version; horizontal-stretch: 0; wrap: no-wrap; }
+                }
+                press := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.selected = index; root.open(); }
+                }
+            }
+        }
+    }
+}
+
+// The report's exact text.
+component Full inherits Rectangle {
+    in property <[string]> report;
+    public function take-focus() { keys.focus(); }
+    function by(distance: length) {
+        list.content-y = clamp(list.content-y + distance, min(0px, list.visible-height - list.content-height), 0px);
+    }
+    vertical-stretch: 1;
+    border-radius: Theme.radius-card;
+    background: Theme.raise;
+    border-width: keys.has-focus ? Theme.border-thin : Theme.border-none;
+    border-color: Theme.accent;
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.UpArrow) { root.by(Theme.size-row); return accept; }
+            if (event.text == Key.DownArrow) { root.by(-Theme.size-row); return accept; }
+            if (event.text == Key.PageUp) { root.by(list.visible-height); return accept; }
+            if (event.text == Key.PageDown) { root.by(-list.visible-height); return accept; }
+            return reject;
+        }
+        list := ListView {
+            x: Theme.space-wider;
+            y: Theme.space-wider;
+            width: parent.width - 2 * self.x;
+            height: parent.height - 2 * self.y;
+            for chunk in root.report: VerticalLayout {
+                Selectable {
+                    text: chunk;
+                    wrap: char-wrap;
+                    font-family: Theme.mono;
+                    font-size: Theme.text-note;
+                }
+            }
+        }
+    }
+}
+
+export component Reporter inherits Window {
+    title: "Report a problem";
+    preferred-width: 780px;
+    preferred-height: 660px;
+    min-width: 420px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-family: Theme.font;
+    default-font-size: Theme.text-body;
+
+    // "consent", "pick", "details", "preview" or "done".
+    in property <string> page: "pick";
+    in property <string> consent-text;
+
+    in property <[App]> apps;
+    in-out property <int> selected: -1;
+
+    in property <string> details-title;
+    in property <[string]> kinds;
+    in-out property <int> kind;
+    in-out property <string> notes;
+    in property <bool> live-available;
+    in-out property <bool> live;
+    in property <bool> preparing;
+
+    in property <string> summary;
+    in property <[Metric]> metrics;
+    in property <string> redactions;
+    in property <string> own-notes;
+    in property <string> system;
+    // The report's exact text, in pieces small enough to lay out as needed.
+    in property <[string]> report;
+    in property <string> sha;
+    in property <string> status;
+    in-out property <bool> full-report;
+    in property <bool> can-save;
+    in property <bool> can-send;
+    in property <bool> saving;
+    in property <bool> sending;
+
+    in property <string> done-title;
+    in property <string> done-body;
+
+    callback quit;
+    callback accept-consent;
+    callback next;
+    callback back;
+    callback preview;
+    callback save;
+    callback send;
+
+    public function match-tone() {
+        Palette.color-scheme = Theme.day ? ColorScheme.light : ColorScheme.dark;
+    }
+    init => { root.match-tone(); }
+
+    function escape() {
+        if (root.page == "details") {
+            root.back();
+        } else if (root.page == "preview") {
+            if (root.full-report) { root.full-report = false; } else { root.back(); }
+        } else {
+            root.quit();
+        }
+    }
+
+    // What Enter does when no control has a use for it.
+    function proceed() {
+        if (root.page == "consent") {
+            root.accept-consent();
+        } else if (root.page == "pick" && root.selected >= 0) {
+            root.next();
+        } else if (root.page == "details" && !root.preparing) {
+            root.preview();
+        } else if (root.page == "done") {
+            root.quit();
+        }
+    }
+
+    // A button that is turned off drops the keyboard, so take it back.
+    changed preparing => { window-keys.focus(); }
+    changed saving => { window-keys.focus(); }
+    changed sending => { window-keys.focus(); }
+
+    forward-focus: window-keys;
+    window-keys := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Escape) { root.escape(); return accept; }
+            if (event.text == Key.Return) { root.proceed(); return accept; }
+            return reject;
+        }
+
+        if root.page == "consent": Page {
+            Title { text: "Before you start"; note: "Your report, your choice."; }
+            Scroller {
+                Card {
+                    Words { text: root.consent-text; }
+                }
+                Notice { text: "Review first. Save a copy or choose to send it. You stay in control."; }
+            }
+            Footer {
+                Gap { }
+                Button { text: "Quit"; clicked => { root.quit(); } }
+                Button {
+                    text: "Continue";
+                    primary: true;
+                    init => { self.take-focus(); }
+                    clicked => { root.accept-consent(); }
+                }
+            }
+        }
+
+        if root.page == "pick": Page {
+            Title {
+                text: "Which app has the problem?";
+                note: "Recent crashes and freezes appear first.";
+                end: "Step 1 of 3";
+            }
+            if root.apps.length == 0: Note {
+                text: "No reportable apps were found. Installed bread apps appear here unless they are excluded in Bug reports settings.";
+            }
+            if root.apps.length == 0: Rectangle { vertical-stretch: 1; }
+            if root.apps.length > 0: Apps {
+                apps: root.apps;
+                selected <=> root.selected;
+                init => { self.take-focus(); }
+                open => { root.next(); }
+            }
+            Notice { text: "Nothing is sent automatically. You can inspect the report before deciding."; }
+            Footer {
+                Gap { }
+                Button { text: "Cancel"; clicked => { root.quit(); } }
+                Button {
+                    text: "Describe problem";
+                    primary: true;
+                    enabled: root.selected >= 0;
+                    clicked => { root.next(); }
+                }
+            }
+        }
+
+        if root.page == "details": Page {
+            Title { text: root.details-title; end: "Step 2 of 3"; }
+            Scroller {
+                Label { text: "What happened?"; }
+                Choices {
+                    options: root.kinds;
+                    chosen <=> root.kind;
+                    init => { self.take-focus(); }
+                }
+                Label { text: "Anything else? (optional)"; }
+                Note { text: "What were you doing, and what did you expect to happen?"; }
+                Notes {
+                    height: 140px;
+                    text <=> root.notes;
+                    label: "Your notes";
+                    placeholder: "Describe the problem in your own words";
+                }
+                if root.live-available: Toggle {
+                    text: "Include a stack trace of the frozen app";
+                    note: "Function names and offsets only, no memory.";
+                    on <=> root.live;
+                }
+                Notice { text: "Leave out passwords and private text. Personal details are scrubbed, and you can review the result next."; }
+            }
+            Footer {
+                Button { text: "Back"; clicked => { root.back(); } }
+                Gap { }
+                Button {
+                    text: root.preparing ? "Preparing…" : "Preview report";
+                    primary: true;
+                    enabled: !root.preparing;
+                    clicked => { root.preview(); }
+                }
+            }
+        }
+
+        if root.page == "preview": Page {
+            Title {
+                text: root.full-report ? "Full report" : "Review your report";
+                note: root.full-report ? "The exact data that is saved or sent." : root.summary;
+                end: "Step 3 of 3";
+            }
+            if !root.full-report && root.metrics.length == 0: Rectangle { vertical-stretch: 1; }
+            if !root.full-report && root.metrics.length > 0: Scroller {
+                init => { self.take-focus(); }
+                Card {
+                    HorizontalLayout {
+                        spacing: Theme.space-wider;
+                        for metric in root.metrics: VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: start;
+                            spacing: Theme.space-adjacent;
+                            Words { text: metric.value; font-size: Theme.text-heading; }
+                            Note { text: metric.title; }
+                        }
+                    }
+                }
+                if root.redactions != "": Notice { text: root.redactions; }
+                if root.own-notes != "": Card {
+                    Label { text: "Your notes, after scrubbing"; }
+                    Selectable { text: root.own-notes; }
+                }
+                if root.system != "": Card {
+                    Label { text: "App and system"; }
+                    Selectable { text: root.system; }
+                }
+                if root.report.length > 0: Button {
+                    text: "Show the full report";
+                    clicked => { root.full-report = true; }
+                }
+                if root.sha != "": Selectable {
+                    text: "SHA-256  " + root.sha;
+                    ink: Theme.mute;
+                    font-family: Theme.mono;
+                    font-size: Theme.text-note;
+                    wrap: char-wrap;
+                }
+            }
+            if root.full-report: Full {
+                report: root.report;
+                init => { self.take-focus(); }
+            }
+            Note { text: root.status; color: Theme.fg; }
+            Footer {
+                Button {
+                    text: "Back";
+                    clicked => { root.escape(); }
+                }
+                Gap { }
+                Button { text: "Cancel"; clicked => { root.quit(); } }
+                Button {
+                    text: "Save to a file…";
+                    primary: !root.can-send;
+                    enabled: root.can-save && !root.saving;
+                    clicked => { root.save(); }
+                }
+                Button {
+                    text: root.sending ? "Sending…" : "Send";
+                    primary: root.can-send;
+                    enabled: root.can-send && !root.sending;
+                    clicked => { root.send(); }
+                }
+            }
+        }
+
+        if root.page == "done": Page {
+            Title { text: root.done-title; }
+            Scroller {
+                Card {
+                    Selectable { text: root.done-body; }
+                }
+            }
+            Footer {
+                Gap { }
+                Button {
+                    text: "Close";
+                    primary: true;
+                    init => { self.take-focus(); }
+                    clicked => { root.quit(); }
+                }
+            }
+        }
+    }
+}
