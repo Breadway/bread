@@ -15,9 +15,8 @@ Treat that file, not this one, as the source of truth.
 
 ## Remotes
 
-- `origin`: Forgejo (`git.breadway.dev`), authoritative.
-- `github`: mirror. Push tags/releases per `CONTRIBUTING.md`; day-to-day
-  work pushes to `origin` only.
+- `origin`: GitHub (`https://github.com/Breadway/bread.git`), authoritative. Push and open PRs here.
+- `forgejo`: `git.breadway.dev`, a copy that is made from GitHub on a timer. Do not push or merge there.
 
 ## CI
 
