@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bread_bug::config::{store_root, BugConfig};
+use bread_bug::procid::exe_matches_app;
 use bread_bug::store::{app_for_event, Marker, MarkerKind, Store, DAEMON_APP};
 use bread_scrub::ScrubContext;
 use bread_shared::apps::{is_known_app, KNOWN_APPS};
@@ -47,6 +48,16 @@ fn ingest_journal_line(store: &Store, line: &[u8]) {
     let Some((_, app)) = APP_UNITS.iter().find(|(name, _)| *name == unit) else {
         return;
     };
+    // sudo and other programs that the app starts log for its unit too, with
+    // their whole command lines. What the app prints comes through stdout.
+    let transport = value.get("_TRANSPORT").and_then(Value::as_str);
+    let exe = value
+        .get("_EXE")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if transport.is_some_and(|t| t != "stdout") && !exe_matches_app(app, exe) {
+        return;
+    }
     let Some(message) = value.get("MESSAGE").and_then(Value::as_str) else {
         return;
     };
@@ -546,7 +557,7 @@ pub fn ipc_heartbeat(
         // heartbeat to track and must not be rejected as an IPC error.
         return Ok(json!({ "ok": true, "tracked": false }));
     };
-    if !bread_bug::procid::exe_matches_app(app, &identity.exe) {
+    if !exe_matches_app(app, &identity.exe) {
         return Err(format!(
             "pid {pid} does not run the '{app}' executable (exe: {})",
             identity.exe
@@ -711,6 +722,10 @@ mod journal_tests {
         ingest_journal_line(
             &store,
             br#"{"_SYSTEMD_USER_UNIT":"unrelated.service","MESSAGE":"not ours"}"#,
+        );
+        ingest_journal_line(
+            &store,
+            br#"{"_SYSTEMD_USER_UNIT":"breadclipd.service","_TRANSPORT":"syslog","_EXE":"/usr/bin/sudo","MESSAGE":"COMMAND=/usr/bin/x --key=1"}"#,
         );
         ingest_journal_line(&store, b"invalid json");
         let reader = bread_bug::store::Reader::open(dir.path());

@@ -404,3 +404,28 @@ fn os_id_cannot_exempt_a_matching_real_username_or_hostname() {
     super::scrub_report(&mut report, &opts.scrub).unwrap();
     assert_ne!(report.system.os_id.as_deref(), Some("bos"));
 }
+
+#[test]
+fn only_kneads_own_lines_come_from_the_login_log() {
+    let log = "\x1b[2m2026-12-30T01:00:00Z\x1b[0m \x1b[33m WARN\x1b[0m \x1b[2mknead::slow\x1b[0m: a frame took 34 ms\n\
+        notes.txt opened by some app\n\
+        2026-12-30T01:00:01Z  WARN otherapp: private\n\
+        thread 'main' panicked at crates/knead/src/state.rs:5:1:\n\
+        no such window\n\
+        note: run with more\n";
+    let lines = knead_lines(log);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].ends_with("knead::slow: a frame took 34 ms"));
+    assert_eq!(lines[2], "no such window");
+}
+
+#[test]
+fn what_sudo_logs_is_left_out() {
+    assert!(is_others(
+        "u : PWD=/ ; USER=root ; COMMAND=/usr/bin/tailscale up --auth-key=x"
+    ));
+    assert!(is_others(
+        "pam_unix(sudo:session): session opened for user root"
+    ));
+    assert!(!is_others("connected to home"));
+}

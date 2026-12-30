@@ -274,33 +274,68 @@ fn runtime_summary(health: Option<&Value>) -> RuntimeSummary {
     }
 }
 
+/// What the login's log says about Knead, which does not write to the journal.
+/// Every program started from the desktop writes there too, so only Knead's
+/// own lines are taken.
+fn knead_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut said = false;
+    for line in text.lines() {
+        let mut plain = String::with_capacity(line.len());
+        let mut parts = line.split('\x1b');
+        plain.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            plain.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        }
+        let mut words = plain.split_whitespace().skip(1);
+        let level = matches!(words.next(), Some("ERROR" | "WARN" | "INFO"));
+        let ours = level && words.next().is_some_and(|w| w.starts_with("knead"));
+        let panicked = plain.contains("panicked at crates/knead");
+        // The message of a panic is on the line after it.
+        if ours || panicked || said {
+            lines.push(plain);
+        }
+        said = panicked;
+    }
+    let old = lines.len().saturating_sub(150);
+    lines.split_off(old)
+}
+
+fn own_log(app: &str) -> Vec<String> {
+    if app != "knead" {
+        return Vec::new();
+    }
+    let folder = dirs::state_dir().unwrap_or_default().join("knead");
+    let read = |name| std::fs::read(folder.join(name)).unwrap_or_default();
+    let mut all = read("session.old.log");
+    all.extend(read("session.log"));
+    knead_lines(&String::from_utf8_lossy(&all))
+}
+
+/// sudo and PAM log for the unit that called them, with whole command lines.
+/// The store may still have some from before breadd left them out.
+fn is_others(line: &str) -> bool {
+    line.contains("COMMAND=") || line.contains("pam_unix(")
+}
+
 fn journal_lines(app: &str) -> Vec<String> {
-    let comm = if app == DAEMON_APP {
-        "breadd".to_string()
-    } else {
-        format!("bread{app}")
-    };
-    let comm_d = format!("_COMM={comm}d");
-    let comm = format!("_COMM={comm}");
-    let out = runcmd::run(
-        "journalctl",
-        &[
-            "--user",
-            "--no-pager",
-            "-n",
-            "150",
-            "-o",
-            "cat",
-            &comm,
-            "+",
-            &comm_d,
-        ],
-        Duration::from_secs(3),
-    )
-    .unwrap_or_default();
+    let comms: Vec<String> = crate::procid::programs(app)
+        .iter()
+        .map(|p| format!("_COMM={p}"))
+        .collect();
+    let mut args = vec!["--user", "--no-pager", "-n", "150", "-o", "cat"];
+    for (n, comm) in comms.iter().enumerate() {
+        if n > 0 {
+            args.push("+");
+        }
+        args.push(comm);
+    }
+    let out = runcmd::run("journalctl", &args, Duration::from_secs(3)).unwrap_or_default();
     out.lines()
-        .map(|l| {
-            let mut l = l.to_string();
+        .map(ToString::to_string)
+        .chain(own_log(app))
+        .filter(|l| !is_others(l))
+        .map(|mut l| {
             if l.len() > MAX_JOURNAL_LINE {
                 let mut cut = MAX_JOURNAL_LINE;
                 while !l.is_char_boundary(cut) {
@@ -349,7 +384,8 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
         Some((_, apps)) => {
             let v = apps
                 .iter()
-                .find(|a| a.id == opts.app)
+                // The panel comes with Knead.
+                .find(|a| a.id == opts.app || opts.app == "shell" && a.id == "knead")
                 .map(|a| a.version.clone());
             (apps, v)
         }
@@ -395,7 +431,11 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
         installed_apps: track_apps,
         runtime: runtime_summary(health.as_ref()),
         markers,
-        logs: snap.logs,
+        logs: snap
+            .logs
+            .into_iter()
+            .filter(|l| !is_others(&l.msg))
+            .collect(),
         daemon_logs,
         events,
         journal: if opts.include_journal {

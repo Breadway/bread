@@ -85,6 +85,19 @@ pub struct Server {
     connection_failures: Arc<std::sync::Mutex<ConnectionFailureLog>>,
 }
 
+/// Whether a client was built in a working copy while this daemon is installed.
+/// Such builds crash on purpose in tests, which is no problem of the user's.
+fn is_test_build(stream: &UnixStream) -> bool {
+    use bread_bug::procid::is_installed_exe;
+    let installed = |pid: &str| {
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Some(is_installed_exe(exe.to_str()?))
+    };
+    let pid = stream.peer_cred().ok().and_then(|cred| cred.pid());
+    let client = pid.and_then(|pid| installed(&pid.to_string()));
+    client == Some(false) && installed("self") == Some(true)
+}
+
 /// Map `SO_PEERCRED` to a rate-limit key. A failure to read credentials is
 /// not fatal: the connection still serves normally, just under an unlabelled
 /// key.
@@ -403,6 +416,7 @@ impl Server {
     }
 
     async fn handle_connection(&self, stream: UnixStream) -> Result<()> {
+        let from_tests = is_test_build(&stream);
         let (read_half, mut write_half) = stream.into_split();
         let mut lines = BufReader::new(read_half).lines();
 
@@ -455,6 +469,18 @@ impl Server {
                 return self
                     .handle_module_host_connection(req, lines, write_half)
                     .await;
+            }
+
+            if from_tests && req.method == "bug.marker" {
+                let ignored = IpcResponse {
+                    id: req.id,
+                    result: Some(json!({ "stored": false })),
+                    error: None,
+                };
+                write_half
+                    .write_all(format!("{}\n", serde_json::to_string(&ignored)?).as_bytes())
+                    .await?;
+                continue;
             }
 
             let response = match self.handle_request(req).await {
