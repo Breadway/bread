@@ -570,6 +570,36 @@ fn unreachable_server_queues_and_flush_delivers_later() {
 }
 
 #[test]
+fn the_daily_check_sends_what_is_waiting() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = env(dir.path());
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    enable_upload(&e, &dead);
+    go(&["--app", "clip", "--send"], &e, "", false).0.unwrap();
+    let accepted = r#"{"receipt":"0123456789abcdef0123456789abcdef","deletion_token":"tok"}"#;
+    let url = serve(vec![(201, accepted), (200, r#"{"status":"received"}"#)]);
+    enable_upload(&e, &url);
+
+    // Its first wait is not over yet.
+    let (_, out) = go(&["status"], &e, "", false);
+    assert!(out.contains("sent 0, 1 still queued"), "{out}");
+    let queue = e.state_dir.join("queue");
+    for file in std::fs::read_dir(queue).unwrap().flatten() {
+        if file.path().extension().is_some_and(|x| x == "meta") {
+            let text = std::fs::read_to_string(file.path()).unwrap();
+            let mut meta: serde_json::Value = serde_json::from_str(&text).unwrap();
+            meta["next_try"] = 0.into();
+            std::fs::write(file.path(), meta.to_string()).unwrap();
+        }
+    }
+    let (r, out) = go(&["status"], &e, "", false);
+    r.unwrap();
+    assert!(out.contains("sent 1, 0 still queued"), "{out}");
+}
+
+#[test]
 fn rejected_report_is_not_queued() {
     let dir = tempfile::tempdir().unwrap();
     let e = env(dir.path());

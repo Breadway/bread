@@ -11,7 +11,8 @@
 /// (commands) namespaces.
 pub const KNOWN_APPS: &[&str] = &[
     "clip", "pad", "bar", "box", "lock", "mon", "paper", "search", "shot", "arr", "crumbs", "help",
-    "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings",
+    "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings", "knead", "shell",
+    "code", "web", "calc", "edit", "pair",
 ];
 
 /// Daemon-internal domains that are reserved and can never be claimed as an

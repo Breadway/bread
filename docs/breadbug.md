@@ -5,6 +5,17 @@ misbehavior. The local capture, scrub, preview, file export and opt-in upload
 client are implemented. The server-side intake service is not part of this
 repo. Tracker: ECO-EP1 (design spec ECO-66).
 
+## How a problem is noticed
+
+* An app with `bread-utils`' client reports panics, fatal signals and freezes
+  to breadd itself.
+* breadd also follows what systemd-coredump writes to the journal, for every
+  installed bread program (`breadd/src/coredump.rs`). It uses the program, the
+  signal and the stack of the thread that crashed, and never opens the core
+  file. A new app only needs an id in `bread-shared/src/apps.rs`.
+* A process that somebody ended with `kill`, and builds from a working copy,
+  do not count.
+
 ## What a user sees
 
 1. An app crashes or freezes, or the user notices a problem.
@@ -68,7 +79,8 @@ the queue, `history --refresh` and `delete`.
   is no account and no stable device identifier.
 * If the server is unreachable (network error, 429, 5xx) the exact bytes go to
   an offline queue (at most 20) and are retried with exponential backoff up to
-  6 hours via `breadbug queue flush`. A report the server rejects is dropped.
+  6 hours by the daily `breadbug-status` timer, or at once with
+  `breadbug queue flush`. A report the server rejects is dropped.
 * A successful send returns a receipt and a deletion token, kept in
   `history.jsonl` (0600). `breadbug delete <receipt>` removes it from the
   server. An identical resend returns the original receipt.
