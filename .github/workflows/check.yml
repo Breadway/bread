@@ -42,7 +42,7 @@ jobs:
       - name: test
         run: cd "src" && bash ci/build.sh cargo test --workspace --locked
 
-      # breadbug-gui is deliberately its own workspace (GTK headers are not a
+      # breadbug-gui is deliberately its own workspace (the UI toolkit is not a
       # dependency of the daemon). Check it explicitly so a broken window,
       # launcher or walkthrough example cannot reach a release build.
       - name: breadbug-gui fmt

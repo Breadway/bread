@@ -606,6 +606,76 @@ async fn emit_with_app_source_still_rejects_foreign_app_namespace() -> Result<()
 }
 
 #[tokio::test]
+async fn emit_with_phone_app_source_accepts_own_namespace_and_rejects_others() -> Result<()> {
+    let harness = TestHarness::spawn()?;
+    harness.wait_until_ready().await?;
+
+    // breadpair publishes under the phone app id and may receive commands.
+    let own = harness
+        .send_request(
+            "emit",
+            json!({
+                "source": "phone",
+                "kind": "bread.phone.ringing",
+                "data": {}
+            }),
+        )
+        .await;
+    assert!(
+        own.is_ok(),
+        "phone app must be able to publish bread.phone.*: {own:?}"
+    );
+
+    let command = harness
+        .send_request(
+            "emit",
+            json!({
+                "source": "phone",
+                "kind": "bread.command.phone.answer",
+                "data": {}
+            }),
+        )
+        .await;
+    assert!(
+        command.is_ok(),
+        "phone app must be able to publish bread.command.phone.*: {command:?}"
+    );
+
+    let foreign = harness
+        .send_request(
+            "emit",
+            json!({
+                "source": "clip",
+                "kind": "bread.phone.ringing",
+                "data": {}
+            }),
+        )
+        .await;
+    assert!(
+        foreign.is_err(),
+        "another app must still be rejected from bread.phone.*"
+    );
+
+    let wrong_namespace = harness
+        .send_request(
+            "emit",
+            json!({
+                "source": "phone",
+                "kind": "bread.clip.copied",
+                "data": {}
+            }),
+        )
+        .await;
+    assert!(
+        wrong_namespace.is_err(),
+        "phone app must still be rejected from another app's namespace"
+    );
+
+    harness.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn state_get_returns_specific_subtree() -> Result<()> {
     let harness = TestHarness::spawn()?;
     harness.wait_until_ready().await?;

@@ -1,4 +1,4 @@
-//! Which actions the preview page may offer, as plain functions with no GTK
+//! Which actions the preview page may offer, as plain functions with no toolkit
 //! in them, so the rules can be unit tested without a display.
 //!
 //! The slot holds the report that Save and Send act on. Every rebuild empties
@@ -29,6 +29,23 @@ pub fn settle<T, E>(slot: &mut Option<T>, built: Result<T, E>) -> bool {
 /// also needs uploads to be switched on.
 pub fn actions(ready: bool, upload_enabled: bool) -> (bool, bool) {
     (ready, ready && upload_enabled)
+}
+
+/// The report's text in pieces of a few lines, so that a large one can be
+/// laid out only as far as it is on screen. Joined with newlines they are the
+/// text again.
+pub fn chunks(text: &str) -> Vec<&str> {
+    const LINES: usize = 20;
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for (n, (at, _)) in text.match_indices('\n').enumerate() {
+        if (n + 1) % LINES == 0 {
+            pieces.push(&text[start..at]);
+            start = at + 1;
+        }
+    }
+    pieces.push(&text[start..]);
+    pieces
 }
 
 #[cfg(test)]
@@ -65,6 +82,14 @@ mod tests {
     fn prepared_report_allows_save_and_send_only_when_uploads_are_on() {
         assert_eq!(actions(true, true), (true, true));
         assert_eq!(actions(true, false), (true, false));
+    }
+
+    #[test]
+    fn chunks_hold_the_exact_text() {
+        for lines in [0, 1, 19, 20, 21, 205] {
+            let text = "line\n".repeat(lines);
+            assert_eq!(chunks(&text).join("\n"), text);
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod consent;
+pub mod elf;
 pub mod ipc;
 pub mod livestack;
 pub mod procid;

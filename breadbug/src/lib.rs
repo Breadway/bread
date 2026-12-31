@@ -685,7 +685,29 @@ fn desktop_notify(title: &str, body: &str) {
     );
 }
 
+/// Send what the server could not be reached for, once its wait is over.
+fn retry_queue(env: &Env, quiet: bool, out: &mut dyn Write) -> Result<()> {
+    let q = Queue::open(&env.state_dir)?;
+    let cfg = BugConfig::load_from(&env.config_path)?;
+    if !cfg.upload_enabled || q.list().is_empty() {
+        return Ok(());
+    }
+    let t = now();
+    let install = install_id(&env.state_dir, t)?;
+    let history = History::open(&env.state_dir)?;
+    let client = Client::new(&cfg.endpoint)?;
+    let (sent, left, dropped) = q.flush(&client, &history, &install, t, false)?;
+    if !quiet {
+        writeln!(
+            out,
+            "Waiting reports: sent {sent}, {left} still queued, {dropped} rejected and dropped."
+        )?;
+    }
+    Ok(())
+}
+
 fn status(env: &Env, notify: bool, quiet: bool, out: &mut dyn Write) -> Result<()> {
+    retry_queue(env, quiet, out)?;
     let h = History::open(&env.state_dir)?;
     if h.list().iter().all(|e| e.receipt.is_none()) {
         if !quiet {

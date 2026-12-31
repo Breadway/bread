@@ -1,0 +1,16 @@
+// Drawn on a 24 by 24 grid with a line 2 wide. Names are Knead's where it has
+// the same drawing.
+export global Icons {
+    public pure function named(name: string) -> string {
+        return name == "box" ? "M4 6h16v12H4z"
+            : name == "cam" ? "M3 8h4l2-3h6l2 3h4v11H3zM12 10a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7"
+            : name == "check" ? "M5 12.5l4.5 4.5L19 7.5"
+            : name == "lock" ? "M6 11h12v9H6zM8.5 11V7.5a3.5 3.5 0 0 1 7 0V11"
+            : name == "note" ? "M5 3h14v18H5zM9 8h6M9 12h6M9 16h3"
+            : name == "screen" ? "M3 5h18v11H3zM9 20h6M12 16v4"
+            : name == "search" ? "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M20 20l-4-4"
+            : name == "shield" ? "M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"
+            : name == "wifi" ? "M2 9a15 15 0 0 1 20 0M5.5 12.5a10 10 0 0 1 13 0M9 16a5 5 0 0 1 6 0M11.5 19.4h1M11.5 20.2h1"
+            : "";
+    }
+}

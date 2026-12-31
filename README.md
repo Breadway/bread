@@ -48,7 +48,7 @@ bread-emit/          Tiny fire-and-forget IPC emitter (hooks / command bus)
 bread-module-host/   Out-of-process sandboxed Lua module runtime
 bread-shared/        Shared types: RawEvent, BreadEvent, AdapterSource
 breadscope/          GTK4 observability window: events, modules, interaction map
-breadbug-gui/        GTK4 front end for the bug reporter
+breadbug-gui/        Knead-themed Slint window for the bug reporter
 packaging/           systemd user service unit (bakery installs this)
 ```
 
@@ -274,7 +274,7 @@ exactly what would be sent first. See [docs/breadbug.md](docs/breadbug.md).
 
 ```bash
 breadbug                          # pick an app, review the report, save or send
-breadbug-launch                   # the same, in the GTK4 window when a display exists
+breadbug-launch                   # the same, in a window when a display exists
 breadbug-launch --tty --app clip  # force the terminal client
 breadbug list                     # installed bread apps, recent problems first
 breadbug --app clip --dry-run     # print the exact report
@@ -368,3 +368,6 @@ The daemon (`breadd`) is the most stable part of the codebase. Active developmen
 ## License
 
 MIT; see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in
+[THIRD_PARTY.md](THIRD_PARTY.md).

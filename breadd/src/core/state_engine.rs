@@ -1458,4 +1458,79 @@ mod tests {
     fn resolve_device_with_empty_ruleset_returns_unknown() {
         assert_eq!(resolve_device(&[], &json!({"vendor_id": "x"})), "unknown");
     }
+
+    #[tokio::test]
+    async fn device_rule_named_phone_still_emits_bread_device_phone_events() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (lua_tx, _lua_rx) = mpsc::unbounded_channel();
+        let (stream_tx, mut stream_rx) = broadcast::channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let state = Arc::new(RwLock::new(RuntimeState::default()));
+        let count = Arc::new(AtomicU64::new(0));
+        let handle = StateHandle::new(state.clone(), cmd_tx);
+        let engine = tokio::spawn(run_state_engine(
+            event_rx,
+            cmd_rx,
+            state,
+            lua_tx,
+            stream_tx,
+            count,
+            shutdown_rx,
+        ));
+
+        handle.set_device_rules(vec![DeviceRule {
+            device: "phone".to_string(),
+            conditions: vec![MatchCondition {
+                vendor_id: Some("1234".to_string()),
+                ..Default::default()
+            }],
+        }]);
+        handle.flush().await.unwrap();
+
+        event_tx
+            .send(BreadEvent::new(
+                "bread.device.connected",
+                AdapterSource::Udev,
+                json!({"id": "dev-phone", "vendor_id": "1234"}),
+            ))
+            .unwrap();
+
+        let mut saw_connected = false;
+        while !saw_connected {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv())
+                .await
+                .expect("timed out waiting for device event")
+                .unwrap();
+            if event.event == "bread.device.phone.connected" {
+                assert_eq!(event.data["device"], "phone");
+                assert_eq!(event.data["id"], "dev-phone");
+                saw_connected = true;
+            }
+        }
+
+        event_tx
+            .send(BreadEvent::new(
+                "bread.device.disconnected",
+                AdapterSource::Udev,
+                json!({"id": "dev-phone"}),
+            ))
+            .unwrap();
+
+        let mut saw_disconnected = false;
+        while !saw_disconnected {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(2), stream_rx.recv())
+                .await
+                .expect("timed out waiting for device event")
+                .unwrap();
+            if event.event == "bread.device.phone.disconnected" {
+                assert_eq!(event.data["device"], "phone");
+                assert_eq!(event.data["id"], "dev-phone");
+                saw_disconnected = true;
+            }
+        }
+
+        shutdown_tx.send(true).unwrap();
+        engine.await.unwrap();
+    }
 }

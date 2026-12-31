@@ -5,6 +5,17 @@ misbehavior. The local capture, scrub, preview, file export and opt-in upload
 client are implemented. The server-side intake service is not part of this
 repo. Tracker: ECO-EP1 (design spec ECO-66).
 
+## How a problem is noticed
+
+* An app with `bread-utils`' client reports panics, fatal signals and freezes
+  to breadd itself.
+* breadd also follows what systemd-coredump writes to the journal, for every
+  installed bread program (`breadd/src/coredump.rs`). It uses the program, the
+  signal and the stack of the thread that crashed, and never opens the core
+  file. A new app only needs an id in `bread-shared/src/apps.rs`.
+* A process that somebody ended with `kill`, and builds from a working copy,
+  do not count.
+
 ## What a user sees
 
 1. An app crashes or freezes, or the user notices a problem.
@@ -68,7 +79,8 @@ the queue, `history --refresh` and `delete`.
   is no account and no stable device identifier.
 * If the server is unreachable (network error, 429, 5xx) the exact bytes go to
   an offline queue (at most 20) and are retried with exponential backoff up to
-  6 hours via `breadbug queue flush`. A report the server rejects is dropped.
+  6 hours by the daily `breadbug-status` timer, or at once with
+  `breadbug queue flush`. A report the server rejects is dropped.
 * A successful send returns a receipt and a deletion token, kept in
   `history.jsonl` (0600). `breadbug delete <receipt>` removes it from the
   server. An identical resend returns the original receipt.
@@ -170,7 +182,7 @@ preview exists so users can inspect the exact payload.
 
 ## Windowed front end
 
-`breadbug-gui [--app ID]` is the GTK4 front end over the same
+`breadbug-gui [--app ID]` is a Slint window over the same
 `breadbug::session` code and the same report bytes as the terminal client. It
 shows the first-run notice, app picker, details, the exact report and the
 done/receipt page.
@@ -181,10 +193,16 @@ actions. It runs `breadbug-gui` when `WAYLAND_DISPLAY` or `DISPLAY` is set and
 `breadbug-gui` makes the same check itself, so running it from a text console
 hands off to `breadbug` instead of failing to open a display.
 
-The checkout can render every page without a desktop:
-`breadbug-gui/dev/walkthrough.sh OUT_DIR` starts an isolated Broadway display,
-drives the real window through all pages, and fails if any PNG is missing or
-too small to contain a page. It never touches the live session.
+The window follows the Bread UI Standard. It takes its colours, sizes, fonts and
+motion from Knead and follows changes while open. Without Knead it uses the
+wallpaper palette, and without that Knead's defaults. Everything works from the
+keyboard: arrows move in lists, Space presses, Enter continues and Escape steps
+back. Saving uses the desktop's file chooser, so it needs an XDG desktop portal
+or `zenity`.
+
+`KNEAD_REPO=PATH breadbug-gui/dev/walkthrough.sh OUT_DIR` drives the real window
+with key events in a hidden Knead, checks saving, queueing and a failed rebuild,
+and writes a picture of each page. It never touches the live session.
 
 ## Consent copy (intended user-facing copy)
 

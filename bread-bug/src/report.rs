@@ -274,33 +274,68 @@ fn runtime_summary(health: Option<&Value>) -> RuntimeSummary {
     }
 }
 
+/// What the login's log says about Knead, which does not write to the journal.
+/// Every program started from the desktop writes there too, so only Knead's
+/// own lines are taken.
+fn knead_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut said = false;
+    for line in text.lines() {
+        let mut plain = String::with_capacity(line.len());
+        let mut parts = line.split('\x1b');
+        plain.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            plain.push_str(part.split_once('m').map_or("", |(_, rest)| rest));
+        }
+        let mut words = plain.split_whitespace().skip(1);
+        let level = matches!(words.next(), Some("ERROR" | "WARN" | "INFO"));
+        let ours = level && words.next().is_some_and(|w| w.starts_with("knead"));
+        let panicked = plain.contains("panicked at crates/knead");
+        // The message of a panic is on the line after it.
+        if ours || panicked || said {
+            lines.push(plain);
+        }
+        said = panicked;
+    }
+    let old = lines.len().saturating_sub(150);
+    lines.split_off(old)
+}
+
+fn own_log(app: &str) -> Vec<String> {
+    if app != "knead" {
+        return Vec::new();
+    }
+    let folder = dirs::state_dir().unwrap_or_default().join("knead");
+    let read = |name| std::fs::read(folder.join(name)).unwrap_or_default();
+    let mut all = read("session.old.log");
+    all.extend(read("session.log"));
+    knead_lines(&String::from_utf8_lossy(&all))
+}
+
+/// sudo and PAM log for the unit that called them, with whole command lines.
+/// The store may still have some from before breadd left them out.
+fn is_others(line: &str) -> bool {
+    line.contains("COMMAND=") || line.contains("pam_unix(")
+}
+
 fn journal_lines(app: &str) -> Vec<String> {
-    let comm = if app == DAEMON_APP {
-        "breadd".to_string()
-    } else {
-        format!("bread{app}")
-    };
-    let comm_d = format!("_COMM={comm}d");
-    let comm = format!("_COMM={comm}");
-    let out = runcmd::run(
-        "journalctl",
-        &[
-            "--user",
-            "--no-pager",
-            "-n",
-            "150",
-            "-o",
-            "cat",
-            &comm,
-            "+",
-            &comm_d,
-        ],
-        Duration::from_secs(3),
-    )
-    .unwrap_or_default();
+    let comms: Vec<String> = crate::procid::programs(app)
+        .iter()
+        .map(|p| format!("_COMM={p}"))
+        .collect();
+    let mut args = vec!["--user", "--no-pager", "-n", "150", "-o", "cat"];
+    for (n, comm) in comms.iter().enumerate() {
+        if n > 0 {
+            args.push("+");
+        }
+        args.push(comm);
+    }
+    let out = runcmd::run("journalctl", &args, Duration::from_secs(3)).unwrap_or_default();
     out.lines()
-        .map(|l| {
-            let mut l = l.to_string();
+        .map(ToString::to_string)
+        .chain(own_log(app))
+        .filter(|l| !is_others(l))
+        .map(|mut l| {
             if l.len() > MAX_JOURNAL_LINE {
                 let mut cut = MAX_JOURNAL_LINE;
                 while !l.is_char_boundary(cut) {
@@ -349,7 +384,8 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
         Some((_, apps)) => {
             let v = apps
                 .iter()
-                .find(|a| a.id == opts.app)
+                // The panel comes with Knead.
+                .find(|a| a.id == opts.app || opts.app == "shell" && a.id == "knead")
                 .map(|a| a.version.clone());
             (apps, v)
         }
@@ -367,8 +403,18 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
         .collect();
     let start = markers.len().saturating_sub(MAX_MARKERS);
     markers.drain(..start);
-    let marker_version = markers.iter().rev().find_map(|m| m.app_version.clone());
-    let build_id = markers.iter().rev().find_map(|m| m.build_id.clone());
+    let trusted: Vec<&Marker> = markers
+        .iter()
+        .rev()
+        .filter(|m| marker_from_installed_or_unknown(&opts.app, m))
+        .collect();
+    let metadata: Vec<&Marker> = if trusted.is_empty() {
+        markers.iter().rev().collect()
+    } else {
+        trusted
+    };
+    let marker_version = metadata.iter().find_map(|m| m.app_version.clone());
+    let build_id = metadata.iter().find_map(|m| m.build_id.clone());
 
     let mut events: Vec<EventRecord> = snap.events.into_iter().chain(daemon.events).collect();
     events.sort_by_key(|e| e.t);
@@ -379,7 +425,7 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
     let daemon_logs: Vec<LogRecord> = daemon
         .logs
         .into_iter()
-        .filter(|l| l.level == "WARN" || l.level == "ERROR")
+        .filter(|l| (l.level == "WARN" || l.level == "ERROR") && !is_others(&l.msg))
         .collect();
 
     let mut report = Report {
@@ -395,7 +441,11 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
         installed_apps: track_apps,
         runtime: runtime_summary(health.as_ref()),
         markers,
-        logs: snap.logs,
+        logs: snap
+            .logs
+            .into_iter()
+            .filter(|l| !is_others(&l.msg))
+            .collect(),
         daemon_logs,
         events,
         journal: if opts.include_journal {
@@ -505,6 +555,97 @@ pub struct AppEntry {
     pub last_problem: Option<(MarkerKind, u64)>,
 }
 
+/// Whether a marker can be attributed to the installed app. Markers record
+/// where the program ran: `process.exe` when present, otherwise the app's own
+/// stack frames. A working-copy or test binary is not installed; a marker
+/// with no usable path evidence is kept.
+fn marker_from_installed_or_unknown(app: &str, marker: &Marker) -> bool {
+    if let Some(process) = &marker.process {
+        if !process.exe.trim().is_empty() && has_directory(&process.exe) {
+            return crate::procid::is_installed_exe(&process.exe);
+        }
+    }
+    for frame in &marker.frames {
+        if !frame_is_program_frame(app, marker, frame) {
+            continue;
+        }
+        let Some(module) = frame.module.as_deref().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        if !has_directory(module) {
+            continue;
+        }
+        if !crate::procid::is_installed_exe(module) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A bare name such as a systemd-coredump module (`breadclipd`, `libc.so.6`)
+/// says nothing about where the program ran. Only a real path is evidence.
+fn has_directory(path: &str) -> bool {
+    Path::new(crate::procid::normalize_exe(path))
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+}
+
+fn frame_is_program_frame(app: &str, marker: &Marker, frame: &Frame) -> bool {
+    let Some(module) = frame.module.as_deref().filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    if is_system_library(module) || is_shared_library(module) {
+        return false;
+    }
+    if let (Some(marker_id), Some(frame_id)) = (&marker.build_id, &frame.build_id) {
+        if marker_id == frame_id {
+            return true;
+        }
+    }
+    if crate::procid::exe_matches_app(app, module)
+        || is_app_test_binary(app, module)
+        || module.ends_with("/<TOKEN>")
+        || module.contains("/target/")
+    {
+        return true;
+    }
+    marker.build_id.is_none() || frame.build_id.is_none()
+}
+
+fn is_app_test_binary(app: &str, module: &str) -> bool {
+    let name = Path::new(crate::procid::normalize_exe(module))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    crate::procid::programs(app).iter().any(|program| {
+        name.strip_prefix(program)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|tag| {
+                tag == "<TOKEN>" || (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_hexdigit()))
+            })
+    })
+}
+
+fn is_system_library(module: &str) -> bool {
+    let module = crate::procid::normalize_exe(module);
+    module.starts_with("/lib/")
+        || module.starts_with("/lib64/")
+        || module.starts_with("/usr/lib/")
+        || module.starts_with("/usr/lib64/")
+        || module.starts_with("/usr/local/lib/")
+        || module.starts_with('[')
+        || module.starts_with("linux-vdso")
+        || (!module.contains('/') && (module.ends_with(".so") || module.contains(".so.")))
+}
+
+fn is_shared_library(module: &str) -> bool {
+    let name = Path::new(crate::procid::normalize_exe(module))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    name.ends_with(".so") || name.contains(".so.")
+}
+
 /// Apps the user can report on: installed bread apps, with ones that
 /// recently crashed or froze first. Without bakery state, apps that have
 /// data in the store.
@@ -522,7 +663,12 @@ pub fn app_entries(reader: &Reader, installed: Option<&[InstalledApp]>) -> Vec<A
             let last_problem = reader
                 .snapshot(&app, 0, 0)
                 .ok()
-                .and_then(|s| s.markers.into_iter().rev().find(|m| m.kind.is_problem()))
+                .and_then(|s| {
+                    s.markers
+                        .into_iter()
+                        .rev()
+                        .find(|m| m.kind.is_problem() && marker_from_installed_or_unknown(&app, m))
+                })
                 .map(|m| (m.kind, m.t));
             AppEntry {
                 app,

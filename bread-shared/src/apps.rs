@@ -11,7 +11,8 @@
 /// (commands) namespaces.
 pub const KNOWN_APPS: &[&str] = &[
     "clip", "pad", "bar", "box", "lock", "mon", "paper", "search", "shot", "arr", "crumbs", "help",
-    "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings", "phone",
+    "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings", "knead", "shell",
+    "code", "web", "calc", "edit", "pair", "phone",
 ];
 
 /// Daemon-internal domains that are reserved and can never be claimed as an
@@ -220,6 +221,7 @@ mod tests {
             "clip",
             "bread.clip.stack_trace.captured"
         ));
+        assert!(validate_app_namespace("phone", "bread.phone.ringing"));
     }
 
     #[test]
@@ -227,6 +229,11 @@ mod tests {
         assert!(!validate_app_namespace("clip", "bread.pad.reminder.due"));
         assert!(!validate_app_namespace("clip", "bread.power.ac.connected"));
         assert!(!validate_app_namespace("clip", "bread.clipboard.copied"));
+        assert!(!validate_app_namespace("clip", "bread.phone.ringing"));
+        assert!(!validate_app_namespace(
+            "phone",
+            "bread.device.phone.connected"
+        ));
     }
 
     #[test]

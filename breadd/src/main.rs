@@ -1,6 +1,7 @@
 mod adapters;
 mod bugstore;
 mod core;
+mod coredump;
 mod ipc;
 mod lua;
 mod module_host;
@@ -161,6 +162,7 @@ async fn main() -> Result<()> {
     ));
     if let Some(store) = bug_store.clone() {
         bugstore::spawn_journal_recorder(store.clone(), shutdown_rx.clone());
+        coredump::spawn(store.clone(), normalized_tx.clone(), shutdown_rx.clone());
         bugstore::spawn_event_recorder(store, event_stream_tx.subscribe());
     }
     if bug_config.watchdog_enabled {

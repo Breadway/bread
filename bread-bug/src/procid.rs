@@ -125,14 +125,36 @@ pub fn exe_matches_app(app: &str, exe: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("");
-    match app {
-        "breadd" => name == "breadd",
-        "bakery" => name == "bakery",
-        "pad" => name == "breadpad" || name == "breadpadd" || name == "breadman",
-        "settings" => name == "bos-settings",
-        "help" => name == "breadhelp" || name == "breadhelpd" || name == "breadhelp-tour",
-        _ => name == format!("bread{app}") || name == format!("bread{app}d"),
-    }
+    programs(app).iter().any(|p| p == name)
+}
+
+/// The programs of an app.
+pub fn programs(app: &str) -> Vec<String> {
+    let named: &[&str] = match app {
+        "breadd" => &["breadd"],
+        "bakery" => &["bakery"],
+        "pad" => &["breadpad", "breadpadd", "breadman"],
+        "settings" => &["bos-settings"],
+        "help" => &["breadhelp", "breadhelpd", "breadhelp-tour"],
+        "knead" => &["knead", "knead-greeter"],
+        "shell" => &["bread-shell"],
+        _ => return vec![format!("bread{app}"), format!("bread{app}d")],
+    };
+    named.iter().map(ToString::to_string).collect()
+}
+
+/// The app that the program at `exe` belongs to.
+pub fn app_for_exe(exe: &str) -> Option<&'static str> {
+    std::iter::once(crate::store::DAEMON_APP)
+        .chain(bread_shared::apps::KNOWN_APPS.iter().copied())
+        .find(|app| exe_matches_app(app, exe))
+}
+
+/// Whether a program was started from where programs are installed, not from a
+/// working copy, where tests crash on purpose.
+pub fn is_installed_exe(exe: &str) -> bool {
+    let folder = Path::new(normalize_exe(exe)).parent();
+    folder.and_then(Path::file_name).is_some_and(|n| n == "bin")
 }
 
 /// Fake `/proc` entries for tests in this crate and in breadd. Not part of
@@ -257,6 +279,13 @@ mod tests {
         assert!(exe_matches_app("pad", "/usr/bin/breadpad (deleted)"));
         assert!(exe_matches_app("clip", "/usr/bin/breadclipd"));
         assert!(exe_matches_app("breadd", "/usr/bin/breadd"));
+        assert!(exe_matches_app("knead", "/usr/local/bin/knead"));
+        assert_eq!(app_for_exe("/usr/local/bin/bread-shell"), Some("shell"));
+        assert_eq!(app_for_exe("/usr/bin/breadd (deleted)"), Some("breadd"));
+        assert_eq!(app_for_exe("/usr/bin/breadcode"), Some("code"));
+        assert_eq!(app_for_exe("/usr/bin/bash"), None);
+        assert!(is_installed_exe("/home/a/.local/bin/breadpad (deleted)"));
+        assert!(!is_installed_exe("/home/a/x/target/release/breadpad"));
         assert!(exe_matches_app("bakery", "/usr/bin/bakery"));
         assert!(exe_matches_app("pad", "/usr/bin/breadman"));
         assert!(exe_matches_app("settings", "/usr/bin/bos-settings"));

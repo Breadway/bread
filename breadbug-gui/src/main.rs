@@ -1,6 +1,8 @@
+use std::process::ExitCode;
+
 use breadbug::Env;
 use breadbug_gui::launch::{self, Frontend};
-use gtk4::prelude::*;
+use slint::ComponentHandle;
 
 const USAGE: &str = "usage: breadbug-gui [--app APP] [--tty]\n\
                      \n\
@@ -8,17 +10,17 @@ const USAGE: &str = "usage: breadbug-gui [--app APP] [--tty]\n\
                      With --tty, or with neither WAYLAND_DISPLAY nor DISPLAY set,\n\
                      it hands off to the breadbug terminal client instead.";
 
-fn main() -> gtk4::glib::ExitCode {
+fn main() -> ExitCode {
     let args = match launch::parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(err) => {
             eprintln!("{err}");
-            return gtk4::glib::ExitCode::FAILURE;
+            return ExitCode::FAILURE;
         }
     };
     if args.help {
         println!("{USAGE}");
-        return gtk4::glib::ExitCode::SUCCESS;
+        return ExitCode::SUCCESS;
     }
 
     if launch::choose(args.tty, launch::display_available()) == Frontend::Tty {
@@ -29,17 +31,25 @@ fn main() -> gtk4::glib::ExitCode {
             "breadbug-gui: could not start {}: {err}\n{USAGE}",
             cli.display()
         );
-        return gtk4::glib::ExitCode::FAILURE;
+        return ExitCode::FAILURE;
     }
 
-    let preselect = args.app.clone();
-    let app = gtk4::Application::builder()
-        .application_id("com.breadway.breadbug")
-        .build();
-    app.connect_activate(move |app| {
-        // The window keeps itself alive through the application.
-        let _ui = breadbug_gui::build_window(app, Env::from_environment(), preselect.clone());
-    });
-    // GTK would try to parse our own flags; we already did.
-    app.run_with_args::<&str>(&[])
+    match run(args.app) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("breadbug-gui: {err}\n{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(preselect: Option<String>) -> Result<(), slint::PlatformError> {
+    let window = breadbug_gui::build_window(
+        Env::from_environment(),
+        preselect,
+        breadbug_gui::system_picker(),
+    )?;
+    slint::set_xdg_app_id("com.breadway.breadbug")?;
+    let _wallpaper = breadbug_gui::look::follow(&window);
+    window.run()
 }
