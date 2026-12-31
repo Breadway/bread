@@ -368,3 +368,6 @@ The daemon (`breadd`) is the most stable part of the codebase. Active developmen
 ## License
 
 MIT; see [LICENSE](LICENSE).
+
+Third-party components and their licences are listed in
+[THIRD_PARTY.md](THIRD_PARTY.md).

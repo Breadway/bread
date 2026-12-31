@@ -1,4 +1,4 @@
-import { ListView, Palette } from "std-widgets.slint";
+import { AboutSlint, ListView, Palette } from "std-widgets.slint";
 import { Button, Card, Choices, Glyph, Label, Note, Notes, Notice, Ring, Scroller, Selectable, Title, Toggle, Words } from "parts.slint";
 import { Theme } from "theme.slint";
 
@@ -189,6 +189,7 @@ export component Reporter inherits Window {
 
     in property <string> done-title;
     in property <string> done-body;
+    in-out property <bool> about;
 
     callback quit;
     callback accept-consent;
@@ -240,7 +241,7 @@ export component Reporter inherits Window {
         }
 
         if root.page == "consent": Page {
-            Title { text: "Before you start"; note: "Your report, your choice."; }
+            Title { text: "Before you start"; note: "Your report, your choice."; about => { root.about = true; } }
             Scroller {
                 Card {
                     Words { text: root.consent-text; }
@@ -264,6 +265,7 @@ export component Reporter inherits Window {
                 text: "Which app has the problem?";
                 note: "Recent crashes and freezes appear first.";
                 end: "Step 1 of 3";
+                about => { root.about = true; }
             }
             if root.apps.length == 0: Note {
                 text: "No reportable apps were found. Installed bread apps appear here unless they are excluded in Bug reports settings.";
@@ -289,7 +291,7 @@ export component Reporter inherits Window {
         }
 
         if root.page == "details": Page {
-            Title { text: root.details-title; end: "Step 2 of 3"; }
+            Title { text: root.details-title; end: "Step 2 of 3"; about => { root.about = true; } }
             Scroller {
                 Label { text: "What happened?"; }
                 Choices {
@@ -329,6 +331,7 @@ export component Reporter inherits Window {
                 text: root.full-report ? "Full report" : "Review your report";
                 note: root.full-report ? "The exact data that is saved or sent." : root.summary;
                 end: "Step 3 of 3";
+                about => { root.about = true; }
             }
             if !root.full-report && root.metrics.length == 0: Rectangle { vertical-stretch: 1; }
             if !root.full-report && root.metrics.length > 0: Scroller {
@@ -394,7 +397,7 @@ export component Reporter inherits Window {
         }
 
         if root.page == "done": Page {
-            Title { text: root.done-title; }
+            Title { text: root.done-title; about => { root.about = true; } }
             Scroller {
                 Card {
                     Selectable { text: root.done-body; }
@@ -408,6 +411,33 @@ export component Reporter inherits Window {
                     init => { self.take-focus(); }
                     clicked => { root.quit(); }
                 }
+            }
+        }
+    }
+
+    if root.about: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.shade;
+        TouchArea { clicked => { root.about = false; } }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 32px, 360px);
+            height: about-column.preferred-height + 32px;
+            border-radius: Theme.radius-card;
+            background: Theme.raise;
+            border-width: Theme.border-thin;
+            border-color: Theme.line-rest;
+            TouchArea { }
+            about-column := VerticalLayout {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                spacing: Theme.space-base;
+                Words { text: "Report a problem"; font-size: Theme.text-heading; }
+                AboutSlint { height: 120px; }
+                Button { text: "Close"; primary: true; clicked => { root.about = false; } }
             }
         }
     }
