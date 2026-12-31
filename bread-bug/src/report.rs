@@ -415,7 +415,7 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
     let daemon_logs: Vec<LogRecord> = daemon
         .logs
         .into_iter()
-        .filter(|l| l.level == "WARN" || l.level == "ERROR")
+        .filter(|l| (l.level == "WARN" || l.level == "ERROR") && !is_others(&l.msg))
         .collect();
 
     let mut report = Report {
