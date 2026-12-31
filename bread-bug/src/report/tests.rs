@@ -454,3 +454,226 @@ fn what_sudo_logs_is_left_out_of_both_stored_logs() {
     let text = String::from_utf8_lossy(&p.bytes);
     assert!(!text.contains("COMMAND=") && !text.contains("pam_unix("));
 }
+
+fn worktree_panic(t: u64) -> Marker {
+    let bid = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b";
+    let mut m = Marker::new(MarkerKind::Panic, t);
+    m.build_id = Some(bid.into());
+    m.frames = vec![
+        Frame {
+            module: Some(
+                "~/.worktrees/breadclip/feature/provider/target/debug/deps/<TOKEN>".into(),
+            ),
+            offset: Some(4660),
+            build_id: Some(bid.into()),
+            symbol: None,
+        },
+        Frame {
+            module: Some("/usr/lib/libc.so.6".into()),
+            offset: Some(16),
+            build_id: Some("772e9a2f0b4c1d3e5f60718293a4b5c6d7e8f901".into()),
+            symbol: None,
+        },
+    ];
+    m
+}
+
+fn installed_older_panic(t: u64) -> Marker {
+    let old = "1111111111111111111111111111111111111111";
+    let mut m = Marker::new(MarkerKind::Panic, t);
+    m.build_id = Some(old.into());
+    m.frames = vec![Frame {
+        module: Some("/usr/local/bin/breadclipd".into()),
+        offset: Some(4660),
+        build_id: Some(old.into()),
+        symbol: None,
+    }];
+    m
+}
+
+fn genuine_freeze(t: u64) -> Marker {
+    let mut m = Marker::new(MarkerKind::Freeze, t);
+    m.process = Some(crate::store::ProcessIdentity {
+        start_ticks: 1,
+        exe: "/usr/local/bin/breadclipd".into(),
+        boot_id: None,
+    });
+    m
+}
+
+#[test]
+fn worktree_problem_is_hidden_and_older_genuine_problem_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", genuine_freeze(10)).unwrap();
+    s.record_marker("clip", worktree_panic(20)).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Freeze, 10)));
+}
+
+#[test]
+fn worktree_problem_with_no_older_problem_is_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", worktree_panic(20)).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, None);
+}
+
+#[test]
+fn problem_from_earlier_installed_version_is_still_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", installed_older_panic(20)).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Panic, 20)));
+}
+
+#[test]
+fn problem_without_evidence_or_only_system_frames_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Panic, 20))
+        .unwrap();
+    let mut system_only = Marker::new(MarkerKind::Panic, 21);
+    system_only.build_id = Some("2222222222222222222222222222222222222222".into());
+    system_only.frames = vec![Frame {
+        module: Some("/usr/lib/libc.so.6".into()),
+        offset: Some(16),
+        build_id: Some("3333333333333333333333333333333333333333".into()),
+        symbol: None,
+    }];
+    s.record_marker("pad", system_only).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    let pad = entries.iter().find(|e| e.app == "pad").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Panic, 20)));
+    assert_eq!(pad.last_problem, Some((MarkerKind::Panic, 21)));
+}
+
+#[test]
+fn report_keeps_non_installed_marker_but_uses_genuine_one_for_build_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut genuine = Marker::new(MarkerKind::Panic, 20);
+    genuine.build_id = Some(BID.into());
+    genuine.app_version = Some("0.3.1".into());
+    store.record_marker("novel", genuine).unwrap();
+    let mut test_marker = worktree_panic(30);
+    test_marker.app_version = Some("0.4.0-test".into());
+    store.record_marker("novel", test_marker).unwrap();
+
+    let mut o = opts(dir.path());
+    o.app = "novel".into();
+    let p = build(&o).unwrap();
+    assert_eq!(
+        p.report.markers.iter().map(|m| m.t).collect::<Vec<_>>(),
+        vec![20, 30]
+    );
+    assert_eq!(p.report.app.build_id.as_deref(), Some(BID));
+    assert_eq!(p.report.app.version.as_deref(), Some("0.3.1"));
+}
+
+#[test]
+fn report_falls_back_to_newest_marker_when_all_are_test_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut older = worktree_panic(20);
+    older.app_version = Some("0.4.0-test-old".into());
+    store.record_marker("novel", older).unwrap();
+    let mut newest = worktree_panic(30);
+    newest.app_version = Some("0.4.0-test".into());
+    let newest_bid = newest.build_id.clone();
+    store.record_marker("novel", newest).unwrap();
+
+    let mut o = opts(dir.path());
+    o.app = "novel".into();
+    let p = build(&o).unwrap();
+    assert_eq!(
+        p.report.markers.iter().map(|m| m.t).collect::<Vec<_>>(),
+        vec![20, 30]
+    );
+    assert_eq!(p.report.app.build_id, newest_bid);
+    assert_eq!(p.report.app.version.as_deref(), Some("0.4.0-test"));
+}
+
+#[test]
+fn bare_coredump_program_name_with_matching_build_id_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let bid = "4444444444444444444444444444444444444444";
+    let mut m = Marker::new(MarkerKind::Crash, 20);
+    m.build_id = Some(bid.into());
+    m.frames = vec![
+        Frame {
+            module: Some("breadclipd".into()),
+            offset: Some(4660),
+            build_id: Some(bid.into()),
+            symbol: None,
+        },
+        Frame {
+            module: Some("libc.so.6".into()),
+            offset: Some(16),
+            build_id: None,
+            symbol: None,
+        },
+    ];
+    s.record_marker("clip", m).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Crash, 20)));
+}
+
+#[test]
+fn bare_coredump_program_name_with_unknown_build_id_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut m = Marker::new(MarkerKind::Crash, 20);
+    m.build_id = Some("5555555555555555555555555555555555555555".into());
+    m.frames = vec![Frame {
+        module: Some("breadclipd".into()),
+        offset: Some(4660),
+        build_id: None,
+        symbol: None,
+    }];
+    s.record_marker("clip", m).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Crash, 20)));
+}
+
+#[test]
+fn bare_coredump_system_libraries_only_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut m = Marker::new(MarkerKind::Crash, 20);
+    m.build_id = Some("6666666666666666666666666666666666666666".into());
+    m.frames = vec![
+        Frame {
+            module: Some("libc.so.6".into()),
+            offset: Some(16),
+            build_id: None,
+            symbol: None,
+        },
+        Frame {
+            module: Some("ld-linux-x86-64.so.2".into()),
+            offset: Some(16),
+            build_id: None,
+            symbol: None,
+        },
+    ];
+    s.record_marker("pad", m).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let pad = entries.iter().find(|e| e.app == "pad").unwrap();
+    assert_eq!(pad.last_problem, Some((MarkerKind::Crash, 20)));
+}
