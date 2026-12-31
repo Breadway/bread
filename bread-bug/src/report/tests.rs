@@ -429,3 +429,28 @@ fn what_sudo_logs_is_left_out() {
     ));
     assert!(!is_others("connected to home"));
 }
+
+#[test]
+fn what_sudo_logs_is_left_out_of_both_stored_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    for app in ["clip", DAEMON_APP] {
+        for (t, line) in [
+            "u : PWD=/ ; USER=root ; COMMAND=/usr/bin/fake-tool login",
+            "pam_unix(sudo:auth): conversation failed",
+            "its own warning",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.append_log(app, "warn", line, 10 + t as u64).unwrap();
+        }
+    }
+    let p = build(&opts(dir.path())).unwrap();
+    for logs in [&p.report.logs, &p.report.daemon_logs] {
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs[0].msg, "its own warning");
+    }
+    let text = String::from_utf8_lossy(&p.bytes);
+    assert!(!text.contains("COMMAND=") && !text.contains("pam_unix("));
+}
