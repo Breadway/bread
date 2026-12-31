@@ -454,3 +454,120 @@ fn what_sudo_logs_is_left_out_of_both_stored_logs() {
     let text = String::from_utf8_lossy(&p.bytes);
     assert!(!text.contains("COMMAND=") && !text.contains("pam_unix("));
 }
+
+fn worktree_panic(t: u64) -> Marker {
+    let bid = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b";
+    let mut m = Marker::new(MarkerKind::Panic, t);
+    m.build_id = Some(bid.into());
+    m.frames = vec![
+        Frame {
+            module: Some(
+                "~/.worktrees/breadclip/feature/provider/target/debug/deps/<TOKEN>".into(),
+            ),
+            offset: Some(4660),
+            build_id: Some(bid.into()),
+            symbol: None,
+        },
+        Frame {
+            module: Some("/usr/lib/libc.so.6".into()),
+            offset: Some(16),
+            build_id: Some("772e9a2f0b4c1d3e5f60718293a4b5c6d7e8f901".into()),
+            symbol: None,
+        },
+    ];
+    m
+}
+
+fn installed_older_panic(t: u64) -> Marker {
+    let old = "1111111111111111111111111111111111111111";
+    let mut m = Marker::new(MarkerKind::Panic, t);
+    m.build_id = Some(old.into());
+    m.frames = vec![Frame {
+        module: Some("/usr/local/bin/breadclipd".into()),
+        offset: Some(4660),
+        build_id: Some(old.into()),
+        symbol: None,
+    }];
+    m
+}
+
+fn genuine_freeze(t: u64) -> Marker {
+    let mut m = Marker::new(MarkerKind::Freeze, t);
+    m.process = Some(crate::store::ProcessIdentity {
+        start_ticks: 1,
+        exe: "/usr/local/bin/breadclipd".into(),
+        boot_id: None,
+    });
+    m
+}
+
+#[test]
+fn worktree_problem_is_hidden_and_older_genuine_problem_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", genuine_freeze(10)).unwrap();
+    s.record_marker("clip", worktree_panic(20)).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Freeze, 10)));
+}
+
+#[test]
+fn worktree_problem_with_no_older_problem_is_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", worktree_panic(20)).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, None);
+}
+
+#[test]
+fn problem_from_earlier_installed_version_is_still_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", installed_older_panic(20)).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Panic, 20)));
+}
+
+#[test]
+fn problem_without_evidence_or_only_system_frames_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    s.record_marker("clip", Marker::new(MarkerKind::Panic, 20))
+        .unwrap();
+    let mut system_only = Marker::new(MarkerKind::Panic, 21);
+    system_only.build_id = Some("2222222222222222222222222222222222222222".into());
+    system_only.frames = vec![Frame {
+        module: Some("/usr/lib/libc.so.6".into()),
+        offset: Some(16),
+        build_id: Some("3333333333333333333333333333333333333333".into()),
+        symbol: None,
+    }];
+    s.record_marker("pad", system_only).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    let pad = entries.iter().find(|e| e.app == "pad").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Panic, 20)));
+    assert_eq!(pad.last_problem, Some((MarkerKind::Panic, 21)));
+}
+
+#[test]
+fn report_ignores_problem_from_non_installed_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let _s = seeded_store(dir.path());
+    {
+        let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+        s.record_marker("clip", worktree_panic(30)).unwrap();
+    }
+    let p = build(&opts(dir.path())).unwrap();
+    assert_eq!(p.report.markers.len(), 1, "{:?}", p.report.markers);
+    assert_eq!(p.report.markers[0].t, 20);
+    assert_eq!(p.report.app.build_id.as_deref(), Some(BID));
+}

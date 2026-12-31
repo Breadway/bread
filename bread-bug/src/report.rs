@@ -399,7 +399,7 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
     let mut markers: Vec<Marker> = snap
         .markers
         .into_iter()
-        .filter(|m| m.kind != MarkerKind::Stopped)
+        .filter(|m| m.kind != MarkerKind::Stopped && marker_from_installed_or_unknown(&opts.app, m))
         .collect();
     let start = markers.len().saturating_sub(MAX_MARKERS);
     markers.drain(..start);
@@ -545,6 +545,86 @@ pub struct AppEntry {
     pub last_problem: Option<(MarkerKind, u64)>,
 }
 
+/// Whether a marker can be attributed to the installed app. Markers record
+/// where the program ran: `process.exe` when present, otherwise the app's own
+/// stack frames. A working-copy or test binary is not installed; a marker
+/// with no usable path evidence is kept.
+fn marker_from_installed_or_unknown(app: &str, marker: &Marker) -> bool {
+    if let Some(process) = &marker.process {
+        if !process.exe.trim().is_empty() {
+            return crate::procid::is_installed_exe(&process.exe);
+        }
+    }
+    for frame in &marker.frames {
+        if !frame_is_program_frame(app, marker, frame) {
+            continue;
+        }
+        let Some(module) = frame.module.as_deref().filter(|m| !m.is_empty()) else {
+            continue;
+        };
+        if !crate::procid::is_installed_exe(module) {
+            return false;
+        }
+    }
+    true
+}
+
+fn frame_is_program_frame(app: &str, marker: &Marker, frame: &Frame) -> bool {
+    if let (Some(marker_id), Some(frame_id)) = (&marker.build_id, &frame.build_id) {
+        if marker_id == frame_id {
+            return true;
+        }
+    }
+    let Some(module) = frame.module.as_deref().filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    if is_system_library(module) || is_shared_library(module) {
+        return false;
+    }
+    if crate::procid::exe_matches_app(app, module)
+        || is_app_test_binary(app, module)
+        || module.ends_with("/<TOKEN>")
+        || module.contains("/target/")
+    {
+        return true;
+    }
+    marker.build_id.is_none() || frame.build_id.is_none()
+}
+
+fn is_app_test_binary(app: &str, module: &str) -> bool {
+    let name = Path::new(crate::procid::normalize_exe(module))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    crate::procid::programs(app).iter().any(|program| {
+        name.strip_prefix(program)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|tag| {
+                tag == "<TOKEN>" || (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_hexdigit()))
+            })
+    })
+}
+
+fn is_system_library(module: &str) -> bool {
+    let module = crate::procid::normalize_exe(module);
+    module.starts_with("/lib/")
+        || module.starts_with("/lib64/")
+        || module.starts_with("/usr/lib/")
+        || module.starts_with("/usr/lib64/")
+        || module.starts_with("/usr/local/lib/")
+        || module.starts_with('[')
+        || module.starts_with("linux-vdso")
+        || (!module.contains('/') && (module.ends_with(".so") || module.contains(".so.")))
+}
+
+fn is_shared_library(module: &str) -> bool {
+    let name = Path::new(crate::procid::normalize_exe(module))
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    name.ends_with(".so") || name.contains(".so.")
+}
+
 /// Apps the user can report on: installed bread apps, with ones that
 /// recently crashed or froze first. Without bakery state, apps that have
 /// data in the store.
@@ -562,7 +642,12 @@ pub fn app_entries(reader: &Reader, installed: Option<&[InstalledApp]>) -> Vec<A
             let last_problem = reader
                 .snapshot(&app, 0, 0)
                 .ok()
-                .and_then(|s| s.markers.into_iter().rev().find(|m| m.kind.is_problem()))
+                .and_then(|s| {
+                    s.markers
+                        .into_iter()
+                        .rev()
+                        .find(|m| m.kind.is_problem() && marker_from_installed_or_unknown(&app, m))
+                })
                 .map(|m| (m.kind, m.t));
             AppEntry {
                 app,
