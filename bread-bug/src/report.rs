@@ -399,12 +399,22 @@ pub fn build(opts: &BuildOptions) -> Result<Prepared> {
     let mut markers: Vec<Marker> = snap
         .markers
         .into_iter()
-        .filter(|m| m.kind != MarkerKind::Stopped && marker_from_installed_or_unknown(&opts.app, m))
+        .filter(|m| m.kind != MarkerKind::Stopped)
         .collect();
     let start = markers.len().saturating_sub(MAX_MARKERS);
     markers.drain(..start);
-    let marker_version = markers.iter().rev().find_map(|m| m.app_version.clone());
-    let build_id = markers.iter().rev().find_map(|m| m.build_id.clone());
+    let trusted: Vec<&Marker> = markers
+        .iter()
+        .rev()
+        .filter(|m| marker_from_installed_or_unknown(&opts.app, m))
+        .collect();
+    let metadata: Vec<&Marker> = if trusted.is_empty() {
+        markers.iter().rev().collect()
+    } else {
+        trusted
+    };
+    let marker_version = metadata.iter().find_map(|m| m.app_version.clone());
+    let build_id = metadata.iter().find_map(|m| m.build_id.clone());
 
     let mut events: Vec<EventRecord> = snap.events.into_iter().chain(daemon.events).collect();
     events.sort_by_key(|e| e.t);
@@ -551,7 +561,7 @@ pub struct AppEntry {
 /// with no usable path evidence is kept.
 fn marker_from_installed_or_unknown(app: &str, marker: &Marker) -> bool {
     if let Some(process) = &marker.process {
-        if !process.exe.trim().is_empty() {
+        if !process.exe.trim().is_empty() && has_directory(&process.exe) {
             return crate::procid::is_installed_exe(&process.exe);
         }
     }
@@ -562,6 +572,9 @@ fn marker_from_installed_or_unknown(app: &str, marker: &Marker) -> bool {
         let Some(module) = frame.module.as_deref().filter(|m| !m.is_empty()) else {
             continue;
         };
+        if !has_directory(module) {
+            continue;
+        }
         if !crate::procid::is_installed_exe(module) {
             return false;
         }
@@ -569,17 +582,25 @@ fn marker_from_installed_or_unknown(app: &str, marker: &Marker) -> bool {
     true
 }
 
+/// A bare name such as a systemd-coredump module (`breadclipd`, `libc.so.6`)
+/// says nothing about where the program ran. Only a real path is evidence.
+fn has_directory(path: &str) -> bool {
+    Path::new(crate::procid::normalize_exe(path))
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty())
+}
+
 fn frame_is_program_frame(app: &str, marker: &Marker, frame: &Frame) -> bool {
-    if let (Some(marker_id), Some(frame_id)) = (&marker.build_id, &frame.build_id) {
-        if marker_id == frame_id {
-            return true;
-        }
-    }
     let Some(module) = frame.module.as_deref().filter(|m| !m.is_empty()) else {
         return false;
     };
     if is_system_library(module) || is_shared_library(module) {
         return false;
+    }
+    if let (Some(marker_id), Some(frame_id)) = (&marker.build_id, &frame.build_id) {
+        if marker_id == frame_id {
+            return true;
+        }
     }
     if crate::procid::exe_matches_app(app, module)
         || is_app_test_binary(app, module)

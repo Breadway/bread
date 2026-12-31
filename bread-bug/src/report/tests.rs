@@ -559,15 +559,121 @@ fn problem_without_evidence_or_only_system_frames_is_shown() {
 }
 
 #[test]
-fn report_ignores_problem_from_non_installed_build() {
+fn report_keeps_non_installed_marker_but_uses_genuine_one_for_build_id() {
     let dir = tempfile::tempdir().unwrap();
-    let _s = seeded_store(dir.path());
-    {
-        let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
-        s.record_marker("clip", worktree_panic(30)).unwrap();
-    }
-    let p = build(&opts(dir.path())).unwrap();
-    assert_eq!(p.report.markers.len(), 1, "{:?}", p.report.markers);
-    assert_eq!(p.report.markers[0].t, 20);
+    let store = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut genuine = Marker::new(MarkerKind::Panic, 20);
+    genuine.build_id = Some(BID.into());
+    genuine.app_version = Some("0.3.1".into());
+    store.record_marker("novel", genuine).unwrap();
+    let mut test_marker = worktree_panic(30);
+    test_marker.app_version = Some("0.4.0-test".into());
+    store.record_marker("novel", test_marker).unwrap();
+
+    let mut o = opts(dir.path());
+    o.app = "novel".into();
+    let p = build(&o).unwrap();
+    assert_eq!(
+        p.report.markers.iter().map(|m| m.t).collect::<Vec<_>>(),
+        vec![20, 30]
+    );
     assert_eq!(p.report.app.build_id.as_deref(), Some(BID));
+    assert_eq!(p.report.app.version.as_deref(), Some("0.3.1"));
+}
+
+#[test]
+fn report_falls_back_to_newest_marker_when_all_are_test_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut older = worktree_panic(20);
+    older.app_version = Some("0.4.0-test-old".into());
+    store.record_marker("novel", older).unwrap();
+    let mut newest = worktree_panic(30);
+    newest.app_version = Some("0.4.0-test".into());
+    let newest_bid = newest.build_id.clone();
+    store.record_marker("novel", newest).unwrap();
+
+    let mut o = opts(dir.path());
+    o.app = "novel".into();
+    let p = build(&o).unwrap();
+    assert_eq!(
+        p.report.markers.iter().map(|m| m.t).collect::<Vec<_>>(),
+        vec![20, 30]
+    );
+    assert_eq!(p.report.app.build_id, newest_bid);
+    assert_eq!(p.report.app.version.as_deref(), Some("0.4.0-test"));
+}
+
+#[test]
+fn bare_coredump_program_name_with_matching_build_id_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let bid = "4444444444444444444444444444444444444444";
+    let mut m = Marker::new(MarkerKind::Crash, 20);
+    m.build_id = Some(bid.into());
+    m.frames = vec![
+        Frame {
+            module: Some("breadclipd".into()),
+            offset: Some(4660),
+            build_id: Some(bid.into()),
+            symbol: None,
+        },
+        Frame {
+            module: Some("libc.so.6".into()),
+            offset: Some(16),
+            build_id: None,
+            symbol: None,
+        },
+    ];
+    s.record_marker("clip", m).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Crash, 20)));
+}
+
+#[test]
+fn bare_coredump_program_name_with_unknown_build_id_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut m = Marker::new(MarkerKind::Crash, 20);
+    m.build_id = Some("5555555555555555555555555555555555555555".into());
+    m.frames = vec![Frame {
+        module: Some("breadclipd".into()),
+        offset: Some(4660),
+        build_id: None,
+        symbol: None,
+    }];
+    s.record_marker("clip", m).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let clip = entries.iter().find(|e| e.app == "clip").unwrap();
+    assert_eq!(clip.last_problem, Some((MarkerKind::Crash, 20)));
+}
+
+#[test]
+fn bare_coredump_system_libraries_only_is_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(dir.path(), &BugConfig::default(), ctx()).unwrap();
+    let mut m = Marker::new(MarkerKind::Crash, 20);
+    m.build_id = Some("6666666666666666666666666666666666666666".into());
+    m.frames = vec![
+        Frame {
+            module: Some("libc.so.6".into()),
+            offset: Some(16),
+            build_id: None,
+            symbol: None,
+        },
+        Frame {
+            module: Some("ld-linux-x86-64.so.2".into()),
+            offset: Some(16),
+            build_id: None,
+            symbol: None,
+        },
+    ];
+    s.record_marker("pad", m).unwrap();
+    let reader = Reader::open(dir.path());
+    let entries = app_entries(&reader, None);
+    let pad = entries.iter().find(|e| e.app == "pad").unwrap();
+    assert_eq!(pad.last_problem, Some((MarkerKind::Crash, 20)));
 }
