@@ -132,6 +132,7 @@ export component Title inherits HorizontalLayout {
     in property <string> text;
     in property <string> note;
     in property <string> end;
+    callback about;
     min-height: 36px;
     spacing: Theme.space-wider;
     VerticalLayout {
@@ -146,6 +147,10 @@ export component Title inherits HorizontalLayout {
         horizontal-stretch: 0;
         wrap: no-wrap;
         vertical-alignment: top;
+    }
+    Button {
+        text: "About";
+        clicked => { root.about(); }
     }
 }
 
