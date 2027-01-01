@@ -444,10 +444,13 @@ impl Store {
     pub fn wipe_all(&self) -> Result<()> {
         let mut inner = self.lock();
         let apps = self.root.join("apps");
-        match fs::remove_dir_all(&apps) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("remove {}", apps.display())),
+        let pending = self.root.join("pending");
+        for dir in [&apps, &pending] {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("remove {}", dir.display())),
+            }
         }
         inner.sizes.clear();
         inner.scrubber.reset();
