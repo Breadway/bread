@@ -12,7 +12,7 @@
 pub const KNOWN_APPS: &[&str] = &[
     "clip", "pad", "bar", "box", "lock", "mon", "paper", "search", "shot", "arr", "crumbs", "help",
     "bakery", "bin", "cast", "cloud", "ram", "crust", "board", "settings", "knead", "shell",
-    "code", "web", "calc", "edit", "pair",
+    "code", "web", "calc", "edit", "pair", "phone",
 ];
 
 /// Daemon-internal domains that are reserved and can never be claimed as an
@@ -142,6 +142,7 @@ mod tests {
     fn known_apps_are_recognized() {
         assert!(is_known_app("clip"));
         assert!(is_known_app("bakery"));
+        assert!(is_known_app("phone"));
         assert!(is_known_app("cloud"));
         assert!(is_known_app("ram"));
         assert!(is_known_app("crust"));
@@ -220,6 +221,7 @@ mod tests {
             "clip",
             "bread.clip.stack_trace.captured"
         ));
+        assert!(validate_app_namespace("phone", "bread.phone.ringing"));
     }
 
     #[test]
@@ -227,6 +229,11 @@ mod tests {
         assert!(!validate_app_namespace("clip", "bread.pad.reminder.due"));
         assert!(!validate_app_namespace("clip", "bread.power.ac.connected"));
         assert!(!validate_app_namespace("clip", "bread.clipboard.copied"));
+        assert!(!validate_app_namespace("clip", "bread.phone.ringing"));
+        assert!(!validate_app_namespace(
+            "phone",
+            "bread.device.phone.connected"
+        ));
     }
 
     #[test]
@@ -258,6 +265,7 @@ mod tests {
     fn validate_command_event_accepts_known_app_with_verb() {
         assert!(validate_command_event("bread.command.clip.clear"));
         assert!(validate_command_event("bread.command.cast.start"));
+        assert!(validate_command_event("bread.command.phone.control"));
         assert!(validate_command_event("bread.command.clip.stack.clear"));
     }
 
