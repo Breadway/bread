@@ -8,7 +8,11 @@ repo. Tracker: ECO-EP1 (design spec ECO-66).
 ## How a problem is noticed
 
 * An app with `bread-utils`' client reports panics, fatal signals and freezes
-  to breadd itself.
+  to breadd itself. A panic marker is spooled under
+  `$XDG_STATE_HOME/bread/bugstore/pending` before the socket attempt, so a
+  panic while breadd is down or slow is drained when breadd is next running.
+  breadd still filters markers from non-installed test builds and unknown app
+  ids when draining.
 * breadd also follows what systemd-coredump writes to the journal, for every
   installed bread program (`breadd/src/coredump.rs`). It uses the program, the
   signal and the stack of the thread that crashed, and never opens the core
@@ -42,6 +46,7 @@ to be queried:
 
 ```
 ~/.local/state/bread/bugstore/apps/<app>/{log,events,markers}.jsonl  (+ .1)
+~/.local/state/bread/bugstore/pending/*.json
 ```
 
 Current defaults in `bread-bug/src/config.rs`: each file generation is capped

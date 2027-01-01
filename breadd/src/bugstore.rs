@@ -5,11 +5,12 @@
 //! at startup, recording the event bus into it, mirroring breadd's own
 //! `tracing` output, and the `bug.*` IPC handlers.
 
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bread_bug::config::{store_root, BugConfig};
-use bread_bug::procid::exe_matches_app;
+use bread_bug::procid::{exe_matches_app, is_installed_exe};
 use bread_bug::store::{app_for_event, Marker, MarkerKind, Store, DAEMON_APP};
 use bread_scrub::ScrubContext;
 use bread_shared::apps::{is_known_app, KNOWN_APPS};
@@ -359,9 +360,35 @@ pub fn ipc_logs(store: Option<&Store>, params: &Value) -> Result<Value, String> 
 /// `bug.marker`: `{app, marker: {kind, t?, app_version?, build_id?, message?,
 /// location?, signal?, frames?}}`. Returns the marker kind so the caller can
 /// emit the matching bus event.
+///
+/// A panic hook also writes the marker to `bread/bugstore/pending` before
+/// sending and passes `spool: <file>`. Ingestion is then done from that file
+/// under one lock, so breadd and the periodic drain cannot store it twice and
+/// the file is only removed after the marker is written to the store.
 pub fn ipc_marker(store: Option<&Store>, params: &Value) -> Result<(String, Marker, bool), String> {
     let store = store.ok_or_else(unavailable)?;
-    let app = app_param(params)?;
+    if let Some(name) = params.get("spool").and_then(Value::as_str) {
+        if !valid_pending_name(name) {
+            return Err("bad spool file name".to_string());
+        }
+        let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        return match ingest_pending_locked(store, name)? {
+            Some(result) => Ok(result),
+            None => {
+                let (app, marker) = marker_from_params(params)?;
+                Ok((app, marker, false))
+            }
+        };
+    }
+    let (app, marker) = marker_from_params(params)?;
+    let stored = store
+        .record_marker(&app, marker.clone())
+        .map_err(|e| e.to_string())?;
+    Ok((app, marker, stored))
+}
+
+fn marker_from_params(params: &Value) -> Result<(String, Marker), String> {
+    let app = app_param(params)?.to_string();
     let mut raw = params
         .get("marker")
         .cloned()
@@ -378,10 +405,127 @@ pub fn ipc_marker(store: Option<&Store>, params: &Value) -> Result<(String, Mark
     // instance the daemon itself observed.
     marker.pid = None;
     marker.process = None;
-    let stored = store
-        .record_marker(app, marker.clone())
-        .map_err(|e| e.to_string())?;
-    Ok((app.to_string(), marker, stored))
+    Ok((app, marker))
+}
+
+const PENDING_DIR: &str = "pending";
+static PENDING_LOCK: Mutex<()> = Mutex::new(());
+
+fn pending_dir(store: &Store) -> PathBuf {
+    store.root().join(PENDING_DIR)
+}
+
+/// One normal filename inside the pending directory, ending in `.json`.
+fn valid_pending_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.ends_with(".json")
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The same rule as the IPC path's `is_test_build`: a working-copy app may
+/// not file a marker while breadd itself is installed from a bin directory.
+fn from_test_build(params: &Value) -> bool {
+    if params.get("installed").and_then(Value::as_bool) != Some(false) {
+        return false;
+    }
+    std::env::current_exe()
+        .map(|p| is_installed_exe(&p.to_string_lossy()))
+        .unwrap_or(false)
+}
+
+/// Read one pending marker and store it. The caller must hold `PENDING_LOCK`.
+fn ingest_pending_locked(
+    store: &Store,
+    name: &str,
+) -> Result<Option<(String, Marker, bool)>, String> {
+    let path = pending_dir(store).join(name);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read pending marker {name}: {e}")),
+    };
+    let params: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("bad pending marker {name}: {e}"));
+        }
+    };
+    if from_test_build(&params) {
+        let _ = std::fs::remove_file(&path);
+        return Ok(None);
+    }
+    let (app, marker) = match marker_from_params(&params) {
+        Ok(value) => value,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("bad pending marker {name}: {e}"));
+        }
+    };
+    let stored = match store.record_marker(&app, marker.clone()) {
+        Ok(stored) => stored,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Err(e) = std::fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(name, error = %e, "a pending bug marker could not be removed");
+        }
+    }
+    Ok(Some((app, marker, stored)))
+}
+
+fn drain_pending(store: &Store, emit_tx: &mpsc::UnboundedSender<BreadEvent>) {
+    let dir = pending_dir(store);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_pending_name(name))
+        .collect();
+    names.sort();
+    for name in names {
+        let outcome = {
+            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            ingest_pending_locked(store, &name)
+        };
+        match outcome {
+            Ok(Some((app, marker, stored))) => {
+                if stored {
+                    publish_marker(emit_tx, &app, &marker, true);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => tracing::warn!(name, error = %err, "a pending bug marker was not stored"),
+        }
+    }
+}
+
+/// Drain panic markers spooled while breadd was down or too slow, once at
+/// startup and then periodically so a late or blocked send is still picked up.
+pub fn spawn_pending_drain(
+    store: Arc<Store>,
+    emit_tx: mpsc::UnboundedSender<BreadEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            drain_pending(&store, &emit_tx);
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
+    });
 }
 
 /// `bug.status`: store usage plus the apps that have data.
@@ -958,5 +1102,120 @@ mod watchdog_store_tests {
         let unavailable_store: Option<Arc<Store>> = None;
         assert!(unavailable_store.is_none());
         assert!(is_grace_event("bread.power.changed"));
+    }
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+    use bread_bug::store::Reader;
+
+    fn store(dir: &tempfile::TempDir) -> Store {
+        Store::open(dir.path(), &BugConfig::default(), ScrubContext::default()).unwrap()
+    }
+
+    fn put(store: &Store, name: &str, params: &Value) {
+        let dir = pending_dir(store);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), serde_json::to_vec(params).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pending_panic_is_drained_and_keeps_its_original_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        put(
+            &store,
+            "1700000000123-42-0.json",
+            &json!({
+                "app": "knead",
+                "installed": true,
+                "marker": {
+                    "kind": "panic",
+                    "t": 1700000000123u64,
+                    "app_version": "1.2.3",
+                    "message": "boom",
+                    "location": "crates/knead/src/main.rs:91"
+                }
+            }),
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drain_pending(&store, &tx);
+        let snapshot = Reader::open(store.root()).snapshot("knead", 10, 0).unwrap();
+        assert_eq!(snapshot.markers.len(), 1);
+        assert_eq!(snapshot.markers[0].kind, MarkerKind::Panic);
+        assert_eq!(snapshot.markers[0].t, 1_700_000_000_123);
+        assert_eq!(snapshot.markers[0].message.as_deref(), Some("boom"));
+        assert!(!pending_dir(&store).join("1700000000123-42-0.json").exists());
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.event, "bread.bug.panic");
+        assert_eq!(event.data["app"], "knead");
+        assert_eq!(event.data["stored"], true);
+    }
+
+    #[test]
+    fn pending_ipc_marker_is_not_recorded_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let name = "1700000000123-42-1.json";
+        put(
+            &store,
+            name,
+            &json!({
+                "app": "clip",
+                "installed": true,
+                "marker": { "kind": "panic", "t": 1700000000123u64, "message": "once" }
+            }),
+        );
+        let params = json!({
+            "app": "clip",
+            "spool": name,
+            "marker": { "kind": "panic", "t": 1700000000123u64, "message": "once" }
+        });
+        let (app, _, stored) = ipc_marker(Some(&store), &params).unwrap();
+        assert_eq!(app, "clip");
+        assert!(stored);
+        let (_, _, stored) = ipc_marker(Some(&store), &params).unwrap();
+        assert!(!stored);
+        let snapshot = Reader::open(store.root()).snapshot("clip", 10, 0).unwrap();
+        assert_eq!(snapshot.markers.len(), 1);
+        assert!(!pending_dir(&store).join(name).exists());
+    }
+
+    #[test]
+    fn pending_unknown_app_and_bad_file_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let pending = pending_dir(&store);
+        std::fs::create_dir_all(&pending).unwrap();
+        put(
+            &store,
+            "1-1-0.json",
+            &json!({ "app": "not-an-app", "marker": { "kind": "panic", "t": 1 } }),
+        );
+        std::fs::write(pending.join("2-1-0.json"), b"not json").unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        drain_pending(&store, &tx);
+        assert!(!pending.join("1-1-0.json").exists());
+        assert!(!pending.join("2-1-0.json").exists());
+        assert!(Reader::open(store.root()).apps().is_empty());
+    }
+
+    #[test]
+    fn pending_name_cannot_escape_the_spool_directory() {
+        for bad in ["../x.json", "/tmp/x.json", ".x.json", "x.txt", "a/b.json"] {
+            assert!(!valid_pending_name(bad), "accepted {bad}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        assert!(ipc_marker(
+            Some(&store),
+            &json!({
+                "app": "clip",
+                "spool": "../x.json",
+                "marker": { "kind": "panic", "t": 1 }
+            })
+        )
+        .is_err());
     }
 }
