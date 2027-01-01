@@ -5,8 +5,11 @@
 //! at startup, recording the event bus into it, mirroring breadd's own
 //! `tracing` output, and the `bug.*` IPC handlers.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bread_bug::config::{store_root, BugConfig};
@@ -371,15 +374,33 @@ pub fn ipc_marker(store: Option<&Store>, params: &Value) -> Result<(String, Mark
         if !valid_pending_name(name) {
             return Err("bad spool file name".to_string());
         }
-        let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        return match ingest_pending_locked(store, name)? {
-            Some(result) => Ok(result),
-            None => {
+        let mut state = pending_lock();
+        return match ingest_pending_locked(&mut state, store, name)? {
+            PendingIngest::Recorded {
+                app,
+                marker,
+                stored,
+            } => Ok((app, *marker, stored)),
+            PendingIngest::AlreadyHandled => {
                 let (app, marker) = marker_from_params(params)?;
                 Ok((app, marker, false))
             }
+            PendingIngest::Missing => {
+                // The pending file vanished without being ingested or wiped
+                // (for example it was deleted externally). Keep the marker
+                // from the IPC request instead of dropping it, and remember
+                // the name only after it is recorded so a failed record can
+                // still be retried.
+                let recorded = record_from_params(store, params)?;
+                state.remember(store, name, PendingOutcome::Ingested);
+                Ok(recorded)
+            }
         };
     }
+    record_from_params(store, params)
+}
+
+fn record_from_params(store: &Store, params: &Value) -> Result<(String, Marker, bool), String> {
     let (app, marker) = marker_from_params(params)?;
     let stored = store
         .record_marker(&app, marker.clone())
@@ -409,7 +430,90 @@ fn marker_from_params(params: &Value) -> Result<(String, Marker), String> {
 }
 
 const PENDING_DIR: &str = "pending";
-static PENDING_LOCK: Mutex<()> = Mutex::new(());
+const MAX_PENDING_BYTES: u64 = 1024 * 1024;
+/// How many recently finished pending file names are remembered. This lets an
+/// IPC request and the periodic drain coordinate after the file is gone.
+const PENDING_HISTORY: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingOutcome {
+    /// The marker was written to the store (or accepted from the IPC params).
+    Ingested,
+    /// A wipe or validation rejection intentionally discarded the marker.
+    Suppressed,
+}
+
+#[derive(Default)]
+struct PendingState {
+    /// Files already ingested whose removal failed, keyed by store root and
+    /// file name; do not ingest them again until they are removed.
+    deferred: HashSet<(PathBuf, String)>,
+    finished_order: VecDeque<(PathBuf, String)>,
+    finished: HashMap<(PathBuf, String), PendingOutcome>,
+}
+
+fn pending_key(store: &Store, name: &str) -> (PathBuf, String) {
+    (store.root().to_path_buf(), name.to_string())
+}
+
+impl PendingState {
+    fn remember(&mut self, store: &Store, name: &str, outcome: PendingOutcome) {
+        let key = pending_key(store, name);
+        if self.finished.insert(key.clone(), outcome).is_none() {
+            self.finished_order.push_back(key);
+            while self.finished_order.len() > PENDING_HISTORY {
+                if let Some(old) = self.finished_order.pop_front() {
+                    self.finished.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn outcome(&self, store: &Store, name: &str) -> Option<PendingOutcome> {
+        self.finished.get(&pending_key(store, name)).copied()
+    }
+
+    fn defer(&mut self, store: &Store, name: &str) {
+        self.deferred.insert(pending_key(store, name));
+    }
+
+    fn is_deferred(&self, store: &Store, name: &str) -> bool {
+        self.deferred.contains(&pending_key(store, name))
+    }
+
+    fn clear_store(&mut self, store: &Store) {
+        let root = store.root();
+        self.deferred.retain(|(path, _)| path != root);
+        self.finished.retain(|(path, _), _| path != root);
+        self.finished_order.retain(|(path, _)| path != root);
+    }
+}
+
+enum PendingIngest {
+    Recorded {
+        app: String,
+        marker: Box<Marker>,
+        stored: bool,
+    },
+    AlreadyHandled,
+    Missing,
+}
+
+struct PendingReadError {
+    message: String,
+    /// The entry is invalid (symlink, non-regular file, too large) and should
+    /// be retired instead of retried on every drain.
+    discard: bool,
+}
+
+static PENDING: OnceLock<Mutex<PendingState>> = OnceLock::new();
+
+fn pending_lock() -> std::sync::MutexGuard<'static, PendingState> {
+    PENDING
+        .get_or_init(|| Mutex::new(PendingState::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
 
 fn pending_dir(store: &Store) -> PathBuf {
     store.root().join(PENDING_DIR)
@@ -438,32 +542,203 @@ fn from_test_build(params: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// Read one pending marker and store it. The caller must hold `PENDING_LOCK`.
+/// True when the pending directory exists and is a real directory (not a
+/// symlink). False when it is absent.
+fn pending_dir_usable(store: &Store) -> Result<bool, String> {
+    let dir = pending_dir(store);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("pending directory {} is a symlink", dir.display()))
+        }
+        Ok(meta) if !meta.file_type().is_dir() => {
+            Err(format!("pending path {} is not a directory", dir.display()))
+        }
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "could not inspect pending directory {}: {e}",
+            dir.display()
+        )),
+    }
+}
+
+/// Read one pending file without following symlinks or reading an unbounded
+/// or non-regular file.
+fn read_pending_bytes(store: &Store, name: &str) -> Result<Option<Vec<u8>>, PendingReadError> {
+    match pending_dir_usable(store) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(message) => {
+            return Err(PendingReadError {
+                message,
+                discard: false,
+            });
+        }
+    }
+    let path = pending_dir(store).join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(PendingReadError {
+                message: format!("pending marker {name} is a symlink"),
+                discard: true,
+            });
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(PendingReadError {
+                message: format!("pending marker {name} is not a regular file"),
+                discard: true,
+            });
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PendingReadError {
+                message: format!("could not inspect pending marker {name}: {e}"),
+                discard: false,
+            });
+        }
+    }
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(PendingReadError {
+                message: format!("could not open pending marker {name} safely: {e}"),
+                // A symlink raced in after the lstat above.
+                discard: std::fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false),
+            });
+        }
+    };
+    let metadata = file.metadata().map_err(|e| PendingReadError {
+        message: format!("could not stat pending marker {name}: {e}"),
+        discard: false,
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(PendingReadError {
+            message: format!("pending marker {name} is not a regular file"),
+            discard: true,
+        });
+    }
+    if metadata.len() > MAX_PENDING_BYTES {
+        return Err(PendingReadError {
+            message: format!("pending marker {name} is too large"),
+            discard: true,
+        });
+    }
+    let mut bytes = Vec::new();
+    let mut limited = (&file).take(MAX_PENDING_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| PendingReadError {
+            message: format!("could not read pending marker {name}: {e}"),
+            discard: false,
+        })?;
+    if bytes.len() as u64 > MAX_PENDING_BYTES {
+        return Err(PendingReadError {
+            message: format!("pending marker {name} is too large"),
+            discard: true,
+        });
+    }
+    Ok(Some(bytes))
+}
+
+/// Remove a pending file after it is handled. If removing fails, move it to a
+/// hidden name the drain ignores; if that also fails, defer it in memory so
+/// the same marker is not ingested again every second.
+fn retire_pending_file(state: &mut PendingState, store: &Store, name: &str) -> bool {
+    let dir = pending_dir(store);
+    let path = dir.join(name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!(name, error = %e, "a pending bug marker could not be removed");
+            let hidden = dir.join(format!(".done-{name}"));
+            match std::fs::rename(&path, &hidden) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(name, error = %e, "a pending bug marker could not be moved aside");
+                    state.defer(store, name);
+                    false
+                }
+            }
+        }
+    }
+}
+
+fn reject_pending_file(state: &mut PendingState, store: &Store, name: &str) {
+    let _ = retire_pending_file(state, store, name);
+    state.remember(store, name, PendingOutcome::Suppressed);
+}
+
+fn cleanup_deferred_locked(state: &mut PendingState, store: &Store) {
+    let root = store.root().to_path_buf();
+    let names: Vec<String> = state
+        .deferred
+        .iter()
+        .filter(|(path, _)| path == &root)
+        .map(|(_, name)| name.clone())
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    if !matches!(pending_dir_usable(store), Ok(true)) {
+        return;
+    }
+    let dir = pending_dir(store);
+    for name in names {
+        match std::fs::remove_file(dir.join(&name)) {
+            Ok(()) => {
+                state.deferred.remove(&(root.clone(), name));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                state.deferred.remove(&(root.clone(), name));
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Read one pending marker and store it. The caller must hold `PENDING`.
 fn ingest_pending_locked(
+    state: &mut PendingState,
     store: &Store,
     name: &str,
-) -> Result<Option<(String, Marker, bool)>, String> {
-    let path = pending_dir(store).join(name);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("could not read pending marker {name}: {e}")),
+) -> Result<PendingIngest, String> {
+    if state.outcome(store, name).is_some() {
+        return Ok(PendingIngest::AlreadyHandled);
+    }
+    let bytes = match read_pending_bytes(store, name) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(PendingIngest::Missing),
+        Err(err) => {
+            if err.discard {
+                reject_pending_file(state, store, name);
+            }
+            return Err(err.message);
+        }
     };
     let params: Value = match serde_json::from_slice(&bytes) {
         Ok(value) => value,
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
+            reject_pending_file(state, store, name);
             return Err(format!("bad pending marker {name}: {e}"));
         }
     };
     if from_test_build(&params) {
-        let _ = std::fs::remove_file(&path);
-        return Ok(None);
+        reject_pending_file(state, store, name);
+        return Ok(PendingIngest::AlreadyHandled);
     }
     let (app, marker) = match marker_from_params(&params) {
         Ok(value) => value,
         Err(e) => {
-            let _ = std::fs::remove_file(&path);
+            reject_pending_file(state, store, name);
             return Err(format!("bad pending marker {name}: {e}"));
         }
     };
@@ -471,18 +746,36 @@ fn ingest_pending_locked(
         Ok(stored) => stored,
         Err(e) => return Err(e.to_string()),
     };
-    if let Err(e) = std::fs::remove_file(&path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(name, error = %e, "a pending bug marker could not be removed");
-        }
-    }
-    Ok(Some((app, marker, stored)))
+    state.remember(store, name, PendingOutcome::Ingested);
+    let _ = retire_pending_file(state, store, name);
+    Ok(PendingIngest::Recorded {
+        app,
+        marker: Box::new(marker),
+        stored,
+    })
 }
 
 fn drain_pending(store: &Store, emit_tx: &mpsc::UnboundedSender<BreadEvent>) {
+    match pending_dir_usable(store) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!(error = %err, "pending bug marker directory was rejected");
+            return;
+        }
+    }
+    {
+        let mut state = pending_lock();
+        cleanup_deferred_locked(&mut state, store);
+    }
     let dir = pending_dir(store);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "pending bug marker directory could not be read");
+            return;
+        }
     };
     let mut names: Vec<String> = entries
         .filter_map(|entry| entry.ok())
@@ -492,16 +785,23 @@ fn drain_pending(store: &Store, emit_tx: &mpsc::UnboundedSender<BreadEvent>) {
     names.sort();
     for name in names {
         let outcome = {
-            let _guard = PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            ingest_pending_locked(store, &name)
+            let mut state = pending_lock();
+            if state.is_deferred(store, &name) {
+                continue;
+            }
+            ingest_pending_locked(&mut state, store, &name)
         };
         match outcome {
-            Ok(Some((app, marker, stored))) => {
-                if stored {
-                    publish_marker(emit_tx, &app, &marker, true);
-                }
+            Ok(PendingIngest::Recorded {
+                app,
+                marker,
+                stored: true,
+            }) => {
+                publish_marker(emit_tx, &app, &marker, true);
             }
-            Ok(None) => {}
+            Ok(PendingIngest::Recorded { stored: false, .. })
+            | Ok(PendingIngest::AlreadyHandled)
+            | Ok(PendingIngest::Missing) => {}
             Err(err) => tracing::warn!(name, error = %err, "a pending bug marker was not stored"),
         }
     }
@@ -578,14 +878,69 @@ pub fn ipc_reload(store: Option<&Store>, watchdog: &Watchdog) -> Result<Value, S
 }
 
 /// `bug.wipe`: `{app?}`; no app wipes the whole store.
+/// Remove pending markers that belong to `app`, holding the same lock as the
+/// drain, so a pending panic cannot recreate an app just wiped. The matching
+/// names are remembered as suppressed so a late IPC request with the same
+/// spool name does not put the app back either.
+fn wipe_pending_app_locked(
+    state: &mut PendingState,
+    store: &Store,
+    app: &str,
+) -> Result<(), String> {
+    match pending_dir_usable(store) {
+        Ok(true) => {}
+        Ok(false) => return Ok(()),
+        Err(err) => return Err(err),
+    }
+    let dir = pending_dir(store);
+    let entries =
+        std::fs::read_dir(&dir).map_err(|e| format!("could not scan pending markers: {e}"))?;
+    let mut names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| valid_pending_name(name))
+        .collect();
+    names.sort();
+    for name in names {
+        let bytes = match read_pending_bytes(store, &name) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(err) => {
+                if err.discard {
+                    reject_pending_file(state, store, &name);
+                }
+                continue;
+            }
+        };
+        let Ok(params) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if params.get("app").and_then(Value::as_str) != Some(app) {
+            continue;
+        }
+        let removed = retire_pending_file(state, store, &name);
+        state.remember(store, &name, PendingOutcome::Suppressed);
+        if !removed {
+            return Err(format!("could not remove pending marker {name}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn ipc_wipe(store: Option<&Store>, params: &Value) -> Result<Value, String> {
     let store = store.ok_or_else(unavailable)?;
     match params.get("app").and_then(Value::as_str) {
         Some(app) => {
             let app = check_app_name(app)?;
+            let mut state = pending_lock();
+            wipe_pending_app_locked(&mut state, store, app)?;
             store.wipe_app(app).map_err(|e| e.to_string())?;
         }
-        None => store.wipe_all().map_err(|e| e.to_string())?,
+        None => {
+            let mut state = pending_lock();
+            store.wipe_all().map_err(|e| e.to_string())?;
+            state.clear_store(store);
+        }
     }
     Ok(json!({ "wiped": true }))
 }
@@ -1199,6 +1554,194 @@ mod pending_tests {
         assert!(!pending.join("1-1-0.json").exists());
         assert!(!pending.join("2-1-0.json").exists());
         assert!(Reader::open(store.root()).apps().is_empty());
+    }
+
+    #[test]
+    fn pending_ingest_does_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let first = store(&dir);
+        let pending = pending_dir(&first);
+        std::fs::create_dir_all(&pending).unwrap();
+        let outside = dir.path().join("outside.json");
+        std::fs::write(
+            &outside,
+            serde_json::to_vec(&json!({
+                "app": "pad",
+                "installed": true,
+                "marker": { "kind": "panic", "t": 9, "message": "outside" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let link = pending.join("evil.json");
+        symlink(&outside, &link).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        drain_pending(&first, &tx);
+        assert!(outside.exists());
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(Reader::open(first.root()).apps().is_empty());
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let second = store(&dir2);
+        let outside_dir = dir2.path().join("outside-pending");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::write(
+            outside_dir.join("marker.json"),
+            serde_json::to_vec(&json!({
+                "app": "pad",
+                "installed": true,
+                "marker": { "kind": "panic", "t": 10, "message": "outside dir" }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pending2 = pending_dir(&second);
+        symlink(&outside_dir, &pending2).unwrap();
+        drain_pending(&second, &tx);
+        assert!(outside_dir.join("marker.json").exists());
+        assert!(Reader::open(second.root()).apps().is_empty());
+    }
+
+    #[test]
+    fn pending_ingest_rejects_oversized_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let pending = pending_dir(&store);
+        std::fs::create_dir_all(&pending).unwrap();
+        let big = pending.join("big.json");
+        std::fs::write(&big, vec![b' '; MAX_PENDING_BYTES as usize + 1]).unwrap();
+        let sub = pending.join("dir.json");
+        std::fs::create_dir(&sub).unwrap();
+        let fifo = pending.join("fifo.json");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: the path is a valid NUL-terminated string and the call only
+        // creates a FIFO entry inside the temporary pending directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        drain_pending(&store, &tx);
+        assert!(!big.exists());
+        assert!(std::fs::symlink_metadata(&sub).is_err());
+        assert!(!fifo.exists());
+        assert!(Reader::open(store.root()).apps().is_empty());
+    }
+
+    #[test]
+    fn per_app_wipe_clears_pending_and_blocks_late_ipc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let pending = pending_dir(&store);
+        put(
+            &store,
+            "clip.json",
+            &json!({
+                "app": "clip",
+                "installed": true,
+                "marker": { "kind": "panic", "t": 1, "message": "clip pending" }
+            }),
+        );
+        put(
+            &store,
+            "pad.json",
+            &json!({
+                "app": "pad",
+                "installed": true,
+                "marker": { "kind": "panic", "t": 2, "message": "pad pending" }
+            }),
+        );
+        let wiped = ipc_wipe(Some(&store), &json!({ "app": "clip" })).unwrap();
+        assert_eq!(wiped["wiped"], true);
+        assert!(!pending.join("clip.json").exists());
+        assert!(pending.join("pad.json").exists());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drain_pending(&store, &tx);
+        assert_eq!(Reader::open(store.root()).apps(), vec!["pad".to_string()]);
+        let late = json!({
+            "app": "clip",
+            "spool": "clip.json",
+            "marker": { "kind": "panic", "t": 1, "message": "clip pending" }
+        });
+        let (_, _, stored) = ipc_marker(Some(&store), &late).unwrap();
+        assert!(!stored);
+        assert_eq!(Reader::open(store.root()).apps(), vec!["pad".to_string()]);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.data["app"], "pad");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn failed_pending_removal_does_not_repeat_marker_or_event() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let pending = pending_dir(&store);
+        let name = "stuck.json";
+        put(
+            &store,
+            name,
+            &json!({
+                "app": "clip",
+                "installed": true,
+                "marker": { "kind": "panic", "t": 7, "message": "stuck" }
+            }),
+        );
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drain_pending(&store, &tx);
+        assert_eq!(
+            Reader::open(store.root())
+                .snapshot("clip", 10, 0)
+                .unwrap()
+                .markers
+                .len(),
+            1
+        );
+        assert_eq!(rx.try_recv().unwrap().data["app"], "clip");
+        drain_pending(&store, &tx);
+        assert_eq!(
+            Reader::open(store.root())
+                .snapshot("clip", 10, 0)
+                .unwrap()
+                .markers
+                .len(),
+            1
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(pending.join(name).exists());
+        std::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o755)).unwrap();
+        drain_pending(&store, &tx);
+        assert!(!pending.join(name).exists());
+        assert_eq!(
+            Reader::open(store.root())
+                .snapshot("clip", 10, 0)
+                .unwrap()
+                .markers
+                .len(),
+            1
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn missing_spool_file_falls_back_to_ipc_marker_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let params = json!({
+            "app": "clip",
+            "spool": "gone.json",
+            "marker": { "kind": "panic", "t": 12345u64, "message": "deleted between" }
+        });
+        let (_, _, stored) = ipc_marker(Some(&store), &params).unwrap();
+        assert!(stored);
+        let (_, _, stored) = ipc_marker(Some(&store), &params).unwrap();
+        assert!(!stored);
+        let snapshot = Reader::open(store.root()).snapshot("clip", 10, 0).unwrap();
+        assert_eq!(snapshot.markers.len(), 1);
+        assert_eq!(snapshot.markers[0].t, 12345);
+        assert_eq!(
+            snapshot.markers[0].message.as_deref(),
+            Some("deleted between")
+        );
     }
 
     #[test]

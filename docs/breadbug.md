@@ -7,6 +7,11 @@ repo. Tracker: ECO-EP1 (design spec ECO-66).
 
 ## How a problem is noticed
 
+  breadd drains pending markers safely: symlinked or non-regular files and
+  files over 1 MiB are rejected without following them, per-app wipe removes
+  that app's pending markers, and a marker whose file cannot be removed is
+  deferred so it is not recorded or announced twice.
+
 * An app with `bread-utils`' client reports panics, fatal signals and freezes
   to breadd itself. A panic marker is spooled under
   `$XDG_STATE_HOME/bread/bugstore/pending` before the socket attempt, so a
