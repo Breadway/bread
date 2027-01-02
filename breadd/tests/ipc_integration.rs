@@ -2813,9 +2813,10 @@ enabled = false
             .env("XDG_RUNTIME_DIR", &runtime_dir)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("HOME", &home)
+            .env("BREAD_DEBUG_WATCHDOG", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()?;
 
         Ok(Self {

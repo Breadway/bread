@@ -71,6 +71,21 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     let bug_config = bugstore::load_config();
     let bug_store = bugstore::open(&bug_config);
+    if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+        eprintln!(
+            "DBG main xdg_config={:?} freeze_ms={} watchdog={} adapters udev={} hypr={} power={} net={} bt={} podman={} store={}",
+            std::env::var("XDG_CONFIG_HOME"),
+            bug_config.freeze_after_ms,
+            bug_config.watchdog_enabled,
+            config.adapters.udev.enabled,
+            config.adapters.hyprland.enabled,
+            config.adapters.power.enabled,
+            config.adapters.network.enabled,
+            config.adapters.bluetooth.enabled,
+            config.adapters.podman.enabled,
+            bug_store.is_some()
+        );
+    }
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;

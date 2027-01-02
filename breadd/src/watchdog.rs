@@ -289,6 +289,27 @@ impl Watchdog {
             self.grace(now);
         }
         let mut inner = self.lock();
+        if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+            let grace = inner
+                .grace_until
+                .map(|g| g.saturating_duration_since(now));
+            let apps: Vec<String> = inner
+                .apps
+                .iter()
+                .map(|(app, beat)| {
+                    format!(
+                        "{app}:silent={:?}:interval={:?}:frozen={}:last={:?}",
+                        now.saturating_duration_since(beat.last),
+                        beat.interval,
+                        beat.frozen,
+                        beat.last
+                    )
+                })
+                .collect();
+            eprintln!(
+                "DBG check dt={since_last_tick:?} grace_left={grace:?} apps={apps:?}"
+            );
+        }
         if inner.grace_until.is_some_and(|g| now < g) {
             // Silence during grace is not evidence of anything: forgive it.
             for beat in inner.apps.values_mut() {

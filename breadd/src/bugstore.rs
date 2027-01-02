@@ -224,10 +224,20 @@ pub fn spawn_grace_listener(watchdog: Arc<Watchdog>, mut rx: broadcast::Receiver
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
-                Ok(evt) if is_grace_event(&evt.event) => watchdog.grace(Instant::now()),
+                Ok(evt) if is_grace_event(&evt.event) => {
+                    if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+                        eprintln!("DBG grace event {}", evt.event);
+                    }
+                    watchdog.grace(Instant::now())
+                }
                 Ok(_) => {}
                 // Missed events may have included a resume: be conservative.
-                Err(broadcast::error::RecvError::Lagged(_)) => watchdog.grace(Instant::now()),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+                        eprintln!("DBG grace lagged {n}");
+                    }
+                    watchdog.grace(Instant::now())
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1052,10 +1062,19 @@ pub fn ipc_heartbeat(
     // heartbeat. A missing `/proc/<pid>/exe` is inconclusive, never a reason
     // to trust the client-supplied app name.
     let Some(identity) = instance.identity.as_ref() else {
+        if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+            eprintln!("DBG heartbeat app={app} pid={pid} identity=None");
+        }
         // The process ended before the daemon could read /proc. It has no
         // heartbeat to track and must not be rejected as an IPC error.
         return Ok(json!({ "ok": true, "tracked": false }));
     };
+    if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+        eprintln!(
+            "DBG heartbeat app={app} pid={pid} exe={} start={} boot={:?}",
+            identity.exe, identity.start_ticks, identity.boot_id
+        );
+    }
     if !exe_matches_app(app, &identity.exe) {
         return Err(format!(
             "pid {pid} does not run the '{app}' executable (exe: {})",
@@ -1112,6 +1131,14 @@ pub fn spawn_watchdog(
             }
             let now = Instant::now();
             let actions = watchdog.check(now, now.saturating_duration_since(last), TICK, probe);
+            if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+                eprintln!(
+                    "DBG tick dt={:?} actions={:?} n={}",
+                    now.saturating_duration_since(last),
+                    actions,
+                    actions.len()
+                );
+            }
             last = now;
             for action in actions {
                 match action {
