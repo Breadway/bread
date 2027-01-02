@@ -2321,7 +2321,7 @@ async fn concurrent_app_child_spawns_never_share_a_copy_path() -> Result<()> {
         for _ in 0..12 {
             let root = root.clone();
             tasks.push(tokio::spawn(async move {
-                let mut child = spawn_named_sleep(&root, "clip").await?;
+                let mut child = spawn_named_process(&root, "clip").await?;
                 // `Command::spawn` returns as the child crosses exec, so for
                 // a moment `/proc/<pid>/exe` can still resolve the forked
                 // parent. Poll briefly instead of assuming an instant switch.
@@ -2365,7 +2365,7 @@ async fn concurrent_app_child_spawns_never_share_a_copy_path() -> Result<()> {
 async fn spawn_waits_out_a_transient_text_file_busy() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let executable = temp.path().join("breadclip");
-    install_test_executable(Path::new("/usr/bin/sleep"), &executable)?;
+    install_test_executable(Path::new("/bin/bash"), &executable)?;
 
     let hold = fs::OpenOptions::new().write(true).open(&executable)?;
     let release = tokio::spawn(async move {
@@ -2653,8 +2653,7 @@ async fn spawn_test_executable(executable: &Path) -> Result<Child> {
     let mut attempt: u32 = 0;
     loop {
         let spawned = Command::new(executable)
-            .arg("30")
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
@@ -2715,16 +2714,19 @@ async fn wait_for_child_exec(child: &mut Child, executable: &Path) -> Result<()>
     }
 }
 
-/// Copy `sleep` to a path whose basename is `bread<app>` and exec it.
+/// Copy `bash` to a path whose basename is `bread<app>` and start it.
 ///
-/// Every call gets a private directory: an executable is never replaced or
-/// truncated while a previous child may still be running it.
-async fn spawn_named_sleep(root: &Path, app: &str) -> Result<Child> {
+/// The child keeps its stdin pipe open, so bash blocks reading commands and
+/// stays alive. A copied `/usr/bin/sleep` does not work on hosts where sleep
+/// is a coreutils multicall link: the renamed copy refuses to run as an
+/// unknown applet. Every call gets a private directory: an executable is
+/// never replaced or truncated while a previous child may still run it.
+async fn spawn_named_process(root: &Path, app: &str) -> Result<Child> {
     let sequence = SPAWN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let dir = root.join(format!("spawn-{sequence}"));
     fs::create_dir_all(&dir)?;
     let executable = dir.join(format!("bread{app}"));
-    install_test_executable(Path::new("/usr/bin/sleep"), &executable)?;
+    install_test_executable(Path::new("/bin/bash"), &executable)?;
     spawn_test_executable(&executable).await
 }
 
@@ -2948,7 +2950,7 @@ enabled = false
     /// bread app, so the daemon's `/proc/<pid>/exe` identity check is exercised
     /// rather than bypassed with the test runner's pid.
     async fn spawn_app_child(&self, app: &str) -> Result<Child> {
-        spawn_named_sleep(self._temp.path(), app).await
+        spawn_named_process(self._temp.path(), app).await
     }
 
     async fn send_request(&self, method: &str, params: Value) -> Result<Value> {
