@@ -369,6 +369,18 @@ pub fn probe(instance: &Instance) -> Probe {
 }
 
 fn probe_in(proc_root: &std::path::Path, instance: &Instance) -> Probe {
+    if std::env::var_os("BREAD_DEBUG_WATCHDOG").is_some() {
+        let stat = procid::read_stat(proc_root, instance.pid);
+        let exe = std::fs::read_link(proc_root.join(instance.pid.to_string()).join("exe"));
+        eprintln!(
+            "DBG probe pid={} stat={stat:?} exe={exe:?} verify={:?}",
+            instance.pid,
+            instance
+                .identity
+                .as_ref()
+                .map(|id| procid::verify_in(proc_root, instance.pid, id))
+        );
+    }
     match &instance.identity {
         Some(id) => match procid::verify_in(proc_root, instance.pid, id) {
             Ok(()) => Probe::Alive,
