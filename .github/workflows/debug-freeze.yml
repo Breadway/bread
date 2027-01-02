@@ -1,6 +1,7 @@
 name: debug freeze
 
 on:
+  pull_request:
   workflow_dispatch:
 
 permissions:
