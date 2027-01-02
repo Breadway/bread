@@ -3,6 +3,7 @@ mod common;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2653,6 +2654,7 @@ async fn spawn_test_executable(executable: &Path) -> Result<Child> {
     let mut attempt: u32 = 0;
     loop {
         let spawned = Command::new(executable)
+            .arg0("sleep")
             .arg("30")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
